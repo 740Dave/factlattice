@@ -56,7 +56,9 @@ def _replies(w):
     out = []
     for t in server.TOOLS:
         for a in _shapes(w):
-            out.append((t["name"], a, tools.dispatch(t["name"], dict(a), tools=eng)))
+            # only names the tool DECLARES: an undeclared name is refused `unknown_argument` before anything runs
+            decl = tools._declared_arguments(t["name"])
+            out.append((t["name"], a, tools.dispatch(t["name"], {k: v for k, v in a.items() if k in decl}, tools=eng)))
     return out
 
 
@@ -235,8 +237,8 @@ def test_the_widened_battery_reaches_and_accepts_the_registered_informational_re
             assert heal_explanation_violations(res) == [], (t["name"], a)
             seen |= {d["reason"] for where, d in walk_reasons(res) if where != "$" and d["reason"] in info_reasons()}
             seen |= {d["reason"] for where, d in walk_reasons(res) if where == "$.heal"}
-    from factlattice_engine.reason_codes import NAMED_CORPUS_REASON
     from factlattice_engine.privacy import PRIVATE_REASON
+    from factlattice_engine.reason_codes import NAMED_CORPUS_REASON
     assert NAMED_CORPUS_REASON in seen, "the battery must reach did_you_mean_semantic without a corpus"
     assert PRIVATE_REASON in seen, "the battery must reach extent.corpora_skipped (a private corpus skipped)"
     assert "self-heal-raised" in seen, "the battery must reach heal.reason (a stale index whose heal fails)"

@@ -21,8 +21,8 @@ np = pytest.importorskip("numpy")
 pytest.importorskip("onnxruntime")
 pytest.importorskip("onnx")
 
-from factlattice_engine.semantic import embedder as E  # noqa: E402
 from factlattice_engine.semantic import embedd as D  # noqa: E402
+from factlattice_engine.semantic import embedder as E  # noqa: E402
 from factlattice_engine.semantic.suggest import SemanticService  # noqa: E402
 from tests.semantic_helpers import _tiny_model  # noqa: E402
 
@@ -390,8 +390,8 @@ def test_an_interactive_doc_embed_rides_the_query_lane(env):
 
 
 def test_suggest_tops_up_interactively(env, monkeypatch, tmp_path):
-    from tests.test_semantic_index import _part, _write_corpus
     from factlattice_engine.semantic import index as I
+    from tests.test_semantic_index import _part, _write_corpus
     root, models, pin = env
     _write_corpus(tmp_path / "corpus")
     seen = []
@@ -432,7 +432,7 @@ def _fake_service(env, script):
         while not stop.is_set():
             try:
                 conn, _ = srv.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             threading.Thread(target=handle, args=(conn,), daemon=True).start()
         srv.close()

@@ -259,7 +259,8 @@ def test_FG1_service_caches_are_bounded(w):
 def test_every_package_in_the_tree_is_in_pyproject():
     """Composition review: a wheel built from the tree lacked factlattice_engine.render and
     factlattice.authoring (pre-existing on main)."""
-    import os, re
+    import os
+    import re
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     declared = set(re.findall(r'"([a-z_.]+)"', open(os.path.join(repo, "pyproject.toml")).read().split("packages = [")[1].split("]")[0]))
     found = set()

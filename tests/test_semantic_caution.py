@@ -14,7 +14,6 @@ unpatched, and test_cross_import_pin binds caution.CANONICAL_EDGE_TYPE to that t
 """
 from __future__ import annotations
 
-import copy
 import json
 
 import pytest
@@ -118,7 +117,7 @@ def test_canonical_edge_wins_over_supersession(world):
 
 
 def test_B3_ranks_and_scores_unchanged_by_the_caution_code(world, monkeypatch):
-    from factlattice_engine import caution as CA     # the switch lives with the caution code
+    from factlattice_engine import caution as CA  # the switch lives with the caution code
     on, _ = _cands(world)
     monkeypatch.setattr(CA, "CAUTION_ENABLED", False)
     off, _ = _cands(world)

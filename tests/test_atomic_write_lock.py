@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from factlattice.authoring import edit
-from factlattice.authoring.edit import EditRefused, set_property, add_node, repair_property
+from factlattice.authoring.edit import EditRefused, add_node, repair_property, set_property
 from factlattice.parser import parse_text
 
 ROUNDS = int(os.environ.get("FL_ATOMIC_ROUNDS", "30"))

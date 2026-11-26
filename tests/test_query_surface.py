@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from factlattice_engine import querylog, readprofile, server, tools
+
 try:                                   # absent at the pre-change commit: the tests that need it then FAIL
     from factlattice_engine import query_surface as qs
 except ImportError:                     # (the module is the feature), the rest fail on behaviour

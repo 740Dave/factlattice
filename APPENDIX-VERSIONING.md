@@ -1,10 +1,8 @@
 # Appendix: Versioning, Change Tracking, and Impact Assessment
 
-**Parent document**: the FactLattice Architecture Review Dossier (not published)
+**Parent document**: [REVIEW-DOSSIER.md](REVIEW-DOSSIER.md) (FactLattice Architecture Review Dossier)
 **Date**: 2026-03-29
 **Status**: Draft — operational appendix for architect review
-
-> **Design, not shipped in this repository.** The corpus-proposals MCP service (`corpus_proposals_*` tools) and the change-record generator described below are a design. They are not implemented here, and the `corpus_proposals_*` tools do not exist in this repository's engine. Read the proposal-service workflow as the context the change-record mechanism was designed for.
 
 ---
 
@@ -22,7 +20,7 @@ This appendix defines the mechanisms for producing that semantic diff from a Fac
 
 ### 1.1 Current State
 
-The corpus-proposals MCP service (a design; not shipped in this repository) manages the governance lifecycle of corpus changes: submit, review, approve/reject/defer, apply. This workflow handles the *intent* of a change but does not capture the *effect*. A proposal says "I want to add a flow step to `[FLOW-TOKEN-REQ]`." After approval and application, no structured record exists of what nodes, edges, and properties actually changed.
+The corpus-proposals MCP service manages the governance lifecycle of corpus changes: submit, review, approve/reject/defer, apply. This workflow handles the *intent* of a change but does not capture the *effect*. A proposal says "I want to add a flow step to `[FLOW-TOKEN-REQ]`." After approval and application, no structured record exists of what nodes, edges, and properties actually changed.
 
 The existing versioning mechanisms in the base document format are document-scoped:
 - **Frontmatter**: `version-scope`, `supersedes-version`, `breaking-changes` — major version lines only

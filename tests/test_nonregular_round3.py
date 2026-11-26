@@ -12,11 +12,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from pathlib import Path
 
 import pytest
 
-from tests.test_nonregular_file_in_root import GOOD, KINDS, NOT_REGULAR, REPO, UNREADABLE, plant, sub_run
+from tests.test_nonregular_file_in_root import KINDS, NOT_REGULAR, REPO, UNREADABLE, plant, sub_run
 from tests.test_nonregular_round2 import _unexempt, w  # noqa: F401  (w: the registry fixture)
 
 FUNCS = {

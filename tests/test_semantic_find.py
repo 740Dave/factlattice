@@ -178,3 +178,19 @@ def test_cli_human_and_json(world):
                          "--corpus", "c", "--json"], capture_output=True, text=True, env=env, cwd=REPO, timeout=120)
     assert js.returncode == 0, js.stderr[-2000:]
     assert json.loads(js.stdout)["kind"] == "semantic-suggestions-not-matches"
+
+
+def test_index_building_note_beside_an_exact_zero_says_the_zero_is_final(world, tmp_path):
+    """2026-11-15: a reader took "ask again shortly" beside an exact zero as covering the zero. The exact matcher never
+    uses the semantic index, so the building note must say the suggestions are pending and exact matching is unaffected."""
+    _t, eng, _svc, pin, _reg = world
+    svc = S.SemanticService(state_root=str(tmp_path / "s4"), model_root=str(tmp_path / "models"),
+                            pin=pin, build_mode="background")
+    eng.semantic = svc
+    r = eng.find(corpus="c", text="zz no such phrase anywhere zz", semantic="on_miss")
+    assert r["success"] and r["total_matched"] == 0
+    blk = r["did_you_mean_semantic"]
+    assert blk["status"] == "index_building" and blk["candidates"] == []
+    assert "exact matching does not use this index" in blk["live_detail"].lower()
+    assert "suggestions" in blk["live_detail"].lower()
+    assert svc.wait_idle(30)

@@ -15,7 +15,6 @@ weights runs only where they are staged, and SKIPS loudly elsewhere.
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import socket
 
@@ -26,8 +25,7 @@ ort = pytest.importorskip("onnxruntime")
 onnx = pytest.importorskip("onnx")
 
 from factlattice_engine.semantic import embedder as E  # noqa: E402
-
-from tests.semantic_helpers import VOCAB, DIM, _sha, _tiny_model  # noqa: E402
+from tests.semantic_helpers import DIM, _tiny_model  # noqa: E402
 
 
 @pytest.fixture()
@@ -114,7 +112,8 @@ def test_no_network_during_load_and_embed(tiny, monkeypatch):
 def test_core_engine_imports_without_the_semantic_extra():
     """[DEC-NO-LLM] as amended: the core engine has zero model dependencies. Importing the
     engine must not import numpy or onnxruntime."""
-    import subprocess, sys
+    import subprocess
+    import sys
     code = ("import sys; import factlattice_engine.tools, factlattice_engine.server; "
             "bad=[m for m in ('onnxruntime','numpy') if m in sys.modules]; "
             "print(','.join(bad)); sys.exit(1 if bad else 0)")

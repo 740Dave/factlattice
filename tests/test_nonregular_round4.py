@@ -9,9 +9,7 @@ Every case runs in a child with a hard timeout. Special files only under tmp_pat
 """
 from __future__ import annotations
 
-import errno
 import json
-import os
 
 import pytest
 

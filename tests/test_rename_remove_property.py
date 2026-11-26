@@ -729,7 +729,7 @@ def _confidence_corpus(n=35):
     out = ["# Roadmap [SPEC:RM-ROOT]\n", "\n- kind: roadmap\n"]
     for i in range(n):
         conf = ("high", "medium", "low")[i % 3]
-        out.append(f"\n## Claim {i} [RM-C{i}]\n\n- statement: Claim {i}: score >= 0.6170 on set 12 (n={i * 7})\n"
+        out.append(f"\n## Claim {i} [RM-C{i}]\n\n- statement: Claim {i}: ZI >= 0.5555 on 029 (n={i * 7})\n"
                    f"- confidence: {conf}\n- evidence: [RM-C{(i + 1) % n}]\n- tag: x{i}\n- tag: y{i}\n")
     return "".join(out)
 
