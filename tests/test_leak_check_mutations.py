@@ -15,8 +15,8 @@ are the table's own: the word printed in a lint failure, case folding, a pin poo
 left unexamined, the closed-list check removed, a closed-list word allowed families its row does not list, a citation of any form accepted, the lint not run, the mask never applied, the lint without the
 generated rules, seven ways of trusting a short leftmost match or a cut-off line, the printed-problems cap, an uncaught RecursionError, a dropped type check on a word or on a citation, and a loosened answer id.
 The digest OUTPUT (the shared workflow's `pr_text_sha256`) has five plants of its own, run against the digest tests: the digest computed over a re-read title, the output written on a refusal,
-the output written on a red run (and only there), the output written as soon as the pull request is read (before the scan), and a second key written beside it. The run line of the two workflow files has plants on the files themselves (WORKFLOW_PLANTS): 999999
-hours, and the option missing, each run against the pin tests with the harness pointed at mutated copies of both files. Every one of them also has the unmutated control through the same harness.
+the output written on a red run (and only there), the output written as soon as the pull request is read (before the scan), and a second key written beside it. The run line of the shared workflow file has plants on the file itself (WORKFLOW_PLANTS): 999999
+hours, the option missing and a second option, each run against the pin tests with the harness pointed at mutated copies of the workflow files (leak-check.yml, the caller, has no run line). Every one of them also has the unmutated control through the same harness.
 The planted control of plant 3 is the run's control step (outside the mask): its failures ignored. They run tests/test_leak_check_allowed_terms.py. What this cannot show: that no OTHER mutation survives.
 
 The runs are independent, so they go through a bounded pool (JOBS child pytest runs at once; the table's cost is the sum of 79 child runs, about 20 s each, and was the longest file of the suite). Each run gets
@@ -42,7 +42,7 @@ PUBLIC_DIR = (
 REAL_SCRIPTS = PUBLIC_DIR / "scripts"
 LOADER = "sixth or first_line or added_later or unexpected or missing_required or digest_held or digest_list or required_by_digest or private_word or near_spelling or listing or lone_surrogate or zero_byte or by_digest or digest_of_its_name or no_option or clean_pr or head_that_is"
 DIGEST = "digest"
-RUN_PIN = "run_line_of_each_workflow_file_is_pinned"  # tests/test_leak_check.py: the pin of the one run line of leak-check.yml and the shared file
+RUN_PIN = "run_line_of_each_workflow_file_is_pinned"  # tests/test_leak_check.py: the pin of the one run line of the shared file (the caller leak-check.yml has none)
 ALLOWED = "allowed"  # every test of tests/test_leak_check_allowed_terms.py has `allowed` in its name
 
 # name -> (old text, new text, the -k expression of the tests that must see it)
@@ -406,8 +406,6 @@ PLANTS = {
 RUN_LINE_TEXT = "        run: python3 .github/workflows/scripts/leak_check.py --max-terms-age-hours 192\n"
 # name -> (the file, old text, new text): one exact text change to a COPY of a workflow file; the pin test must turn red
 WORKFLOW_PLANTS = {
-    "leak-check.yml: the age limit is 999999 hours": ("leak-check.yml", RUN_LINE_TEXT, RUN_LINE_TEXT.replace("192", "999999")),
-    "leak-check.yml: the age option is missing": ("leak-check.yml", RUN_LINE_TEXT, RUN_LINE_TEXT.replace(" --max-terms-age-hours 192", "")),
     "shared-leak-check.yml: the age limit is 999999 hours": ("shared-leak-check.yml", RUN_LINE_TEXT, RUN_LINE_TEXT.replace("192", "999999")),
     "shared-leak-check.yml: the age option is missing": ("shared-leak-check.yml", RUN_LINE_TEXT, RUN_LINE_TEXT.replace(" --max-terms-age-hours 192", "")),
     "shared-leak-check.yml: a second option is added": ("shared-leak-check.yml", RUN_LINE_TEXT, RUN_LINE_TEXT.replace("192", "192 --max-terms-age-hours 999999")),
@@ -581,7 +579,7 @@ def test_the_unmutated_control_is_green_through_the_same_harness(table, expr):
 def test_the_unmutated_workflow_copies_are_green_through_the_same_harness_for_the_pin_tests(table):
     r = table[CONTROL_PREFIX + RUN_PIN]
     assert control_problem(r) is None, control_problem(r)
-    assert re.search(r"\b2 passed", r["text"]), r["text"][-2000:]
+    assert re.search(r"\b1 passed", r["text"]), r["text"][-2000:]  # the one run-line pin test, over the one file that holds the run line (the caller has none)
 
 
 @pytest.mark.parametrize("plant", sorted(WORKFLOW_PLANTS))
