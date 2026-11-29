@@ -37,16 +37,29 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PUBLIC_DIR = (
     ROOT / "publish" / "github" / "workflows" if (ROOT / "publish" / "github" / "workflows").is_dir() else ROOT / ".github" / "workflows"
 )
-SCRIPTS = PUBLIC_DIR / "scripts"
+# the mutation table (tests/test_leak_check_mutations.py) points this at a mutated copy of the scripts and runs this file against it
+SCRIPTS = pathlib.Path(os.environ.get("LEAK_CHECK_SCRIPTS_DIR") or PUBLIC_DIR / "scripts")
+# ... and this at a folder holding a mutated copy of the two workflow files (leak-check.yml, shared-leak-check.yml)
+WORKFLOWS = pathlib.Path(os.environ.get("LEAK_CHECK_WORKFLOWS_DIR") or PUBLIC_DIR)
+LC_FILE, SHARED_FILE = "leak-check.yml", "shared-leak-check.yml"
 GUARD = ROOT / "tools" / "disclosure_guard.py"
 T = "\t"
+RUN_LINE = "python3 .github/workflows/scripts/leak_check.py --max-terms-age-hours 192"  # the one run line of both leak-check workflow files, pinned exactly: 999999 or no option is red
 REPO, OVERLAY = "owner/pub", "owner/overlay"
 BASE_TOKEN, SECRET = "base-read-token", "overlay-read-token"
 VOCAB_TERM, DENY_TERM, AGENT, CORPUS = "quillworks", "marblefoundry", "zorpbot", "frumpkin-lib"
 VOCAB = T.join([VOCAB_TERM, f"built by {VOCAB_TERM} inc", "a vendor name", "vocab-vendor"]) + "\n"
 DENY = T.join([DENY_TERM, f"a {DENY_TERM} order", "a synthetic customer", "deny-customer"]) + "\n"
 TERMS_PATH = "private/neutrality-terms.json"
+# every set of the fake's default overlay, as the first line names them: the .tsv files sorted, then the terms file, then the contexts file when there is one
+DEFAULT_SETS = ("private/disclosure-denylist.tsv", "private/publish-vocabulary.tsv", "private/neutrality-terms.json")
 SHA1 = "1" * 40
+OVERLAY_SHA = "ab12cd34ef" * 4  # the overlay commit the fake serves as its default branch's head
+EXTRA_TERM = "snarflewick"  # a term of a sixth, synthetic rules set
+EXTRA_SET = "private/zorpvocab.tsv"
+NAME_TERM = "glarbnik"  # an invented private word, used below as the stem of an overlay file name
+CONTEXTS_PATH = "private/neutrality-term-contexts.json"
+EXTRA_ROW = T.join([EXTRA_TERM, f"made by {EXTRA_TERM} co", "a synthetic extra set", "extra-set-rule"]) + "\n"
 SHA2 = "2" * 40
 NOW = datetime.datetime.now(datetime.UTC).replace(microsecond=0)
 
@@ -95,12 +108,19 @@ class Fake:
             TERMS_PATH: json.dumps(terms_doc()).encode(),
         }
         self.overlay_status = {}  # path -> forced status
+        self.overlay_branch = "trunk"  # the overlay repository's default branch
+        self.overlay_sha = OVERLAY_SHA  # the head of that branch
+        self.overlay_head_moves = False  # a push lands on the overlay right after the head is first read
+        self.overlay_extra_entries = {}  # name -> type of an entry of private/ that is not a plain file of self.overlay
+        self.overlay_refs = []  # (path, ref) of every contents read
         self.changed_files_override = None
         self.commits_override = None
         self.removed = set()
         self.unreadable_blobs = set()
         self.null_commits = False
         self.move_head_after_files = False
+        self.title_after_first_read = None  # a title edit that lands right after the first read of the pull request
+        self.pr_reads = 0
 
     def blob_sha(self, path):
         return hashlib.sha1(path.encode()).hexdigest()
@@ -115,22 +135,47 @@ class Fake:
             "changed_files": len(pr["files"]) if self.changed_files_override is None else self.changed_files_override,
         }
 
-    def route(self, method, path, query, token):
-        self.calls.append((method, path, token))
-        m = re.fullmatch(rf"/repos/({re.escape(OVERLAY)})/contents/(.+)", path)
-        if m:
+    def overlay_route(self, path, query, token):
+        """-> the answer of the overlay's routes (its repository, its default branch's head, its contents), or None for a path that is not one of them."""
+        if path in (f"/repos/{OVERLAY}", f"/repos/{OVERLAY}/commits/{self.overlay_branch}"):
             if token != SECRET:
                 return 401, b'{"message":"Bad credentials"}', "application/json"
-            rel = m.group(2)
-            if rel in self.overlay_status:
-                return self.overlay_status[rel], b'{"message":"x"}', "application/json"
-            if rel not in self.overlay:
-                return 404, b'{"message":"Not Found"}', "application/json"
-            return 200, self.overlay[rel], "application/vnd.github.raw"
+            if path == f"/repos/{OVERLAY}":
+                return 200, json.dumps({"default_branch": self.overlay_branch}).encode(), "application/json"
+            head = self.overlay_sha
+            if self.overlay_head_moves:
+                self.overlay_sha = "ee" * 20
+            return 200, json.dumps({"sha": head}).encode(), "application/json"
+        m = re.fullmatch(rf"/repos/({re.escape(OVERLAY)})/contents/(.+)", path)
+        if not m:
+            return None
+        if token != SECRET:
+            return 401, b'{"message":"Bad credentials"}', "application/json"
+        rel = m.group(2)
+        self.overlay_refs.append((rel, (query.get("ref") or [""])[0]))
+        if rel in self.overlay_status:
+            return self.overlay_status[rel], b'{"message":"x"}', "application/json"
+        if rel == "private":  # the folder's listing
+            names = {k.split("/", 1)[1]: "file" for k in self.overlay if k.startswith("private/") and "/" not in k[8:]}
+            names.update(self.overlay_extra_entries)
+            return 200, json.dumps([{"name": n, "path": f"private/{n}", "type": t} for n, t in sorted(names.items())]).encode(), "application/json"
+        if rel not in self.overlay:
+            return 404, b'{"message":"Not Found"}', "application/json"
+        return 200, self.overlay[rel], "application/vnd.github.raw"
+
+    def route(self, method, path, query, token):
+        self.calls.append((method, path, token))
+        answer = self.overlay_route(path, query, token)
+        if answer:
+            return answer
         if token != BASE_TOKEN:
             return 401, b'{"message":"Bad credentials"}', "application/json"
         if path == f"/repos/{REPO}/pulls/7":
-            return 200, json.dumps(self.pr_json()).encode(), "application/json"
+            answer = json.dumps(self.pr_json()).encode()
+            self.pr_reads += 1
+            if self.pr_reads == 1 and self.title_after_first_read is not None:
+                self.pr["title"] = self.title_after_first_read
+            return 200, answer, "application/json"
         page = int((query.get("page") or ["1"])[0])
         if path == f"/repos/{REPO}/pulls/7/commits" and self.null_commits:
             return 200, b"null", "application/json"
@@ -201,14 +246,33 @@ def server():
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------- running the script
-def make_base(tmp_path, agents=(), guard=GUARD):
-    """A base checkout as the workflow sees it: the guard, the staged scripts and (optionally) agents/<stem>.md files. Nothing of the PR is in it."""
+def held_digest(path):
+    return hashlib.sha256(path.encode()).hexdigest()
+
+
+HELD_A, HELD_B = "private/zorpheld.tsv", "private/zorpheld-two.tsv"  # invented names of two sets whose required status is held by digest
+
+
+def stage_script(dest, held):
+    """Copy leak_check.py to `dest` with its tuple of digest-held required sets replaced by `held` (digests). A test that needs the script's own tuple copies it unchanged."""
+    src = (SCRIPTS / "leak_check.py").read_text(encoding="utf-8")
+    patched, n = re.subn(r"^HELD_SET_DIGESTS = .*$", f"HELD_SET_DIGESTS = {tuple(held)!r}", src, count=1, flags=re.M)
+    assert n == 1, "the script has no one-line HELD_SET_DIGESTS assignment"
+    dest.write_text(patched, encoding="utf-8")
+
+
+def make_base(tmp_path, agents=(), guard=GUARD, held=()):
+    """A base checkout as the workflow sees it: the guard, the staged scripts and (optionally) agents/<stem>.md files. Nothing of the PR is in it. `held` is the digest list the staged
+    script uses for its digest-held required sets (none by default: the fake overlay holds only invented files); held=None stages the script as shipped."""
     base = tmp_path / "base"
     (base / "tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(guard, base / "tools" / "disclosure_guard.py")
     (base / ".github" / "workflows" / "scripts").mkdir(parents=True, exist_ok=True)
-    for f in ("leak_check.py", "gh_api.py"):
-        shutil.copy(SCRIPTS / f, base / ".github" / "workflows" / "scripts" / f)
+    shutil.copy(SCRIPTS / "gh_api.py", base / ".github" / "workflows" / "scripts" / "gh_api.py")
+    if held is None:
+        shutil.copy(SCRIPTS / "leak_check.py", base / ".github" / "workflows" / "scripts" / "leak_check.py")
+    else:
+        stage_script(base / ".github" / "workflows" / "scripts" / "leak_check.py", held)
     if agents:
         (base / "agents").mkdir(exist_ok=True)
         for a in agents:
@@ -216,12 +280,12 @@ def make_base(tmp_path, agents=(), guard=GUARD):
     return base
 
 
-def workflow_run_text():
-    wf = yaml.safe_load((PUBLIC_DIR / "leak-check.yml").read_text(encoding="utf-8"))
+def workflow_run_text(file=LC_FILE):
+    wf = yaml.safe_load((WORKFLOWS / file).read_text(encoding="utf-8"))
     return next(s["run"] for s in wf["jobs"]["leak-check"]["steps"] if "run" in s)
 
 
-def run_check(tmp_path, fake, secret=SECRET, extra_env=None, base=None, number=7, event=None, run_text=None):
+def run_check(tmp_path, fake, secret=SECRET, extra_env=None, base=None, number=7, event=None, run_text=None, extra_args=""):
     """Run the workflow's own run text under bash in the base checkout, with the environment the workflow's `env:` gives it. -> CompletedProcess."""
     base = base or make_base(tmp_path)
     ev = tmp_path / "event.json"
@@ -246,7 +310,7 @@ def run_check(tmp_path, fake, secret=SECRET, extra_env=None, base=None, number=7
     }
     env.update(extra_env or {})
     return subprocess.run(
-        ["bash", "-e", "-c", run_text or workflow_run_text()], cwd=str(base), env=env, capture_output=True, text=True, timeout=120
+        ["bash", "-e", "-c", (run_text or workflow_run_text()) + extra_args], cwd=str(base), env=env, capture_output=True, text=True, timeout=120
     )
 
 
@@ -260,11 +324,14 @@ def out(p):
 
 def no_term(p):
     text = out(p).lower()
-    for t in (VOCAB_TERM, DENY_TERM, AGENT, CORPUS):
+    for t in (VOCAB_TERM, DENY_TERM, AGENT, CORPUS, EXTRA_TERM, NAME_TERM):
         assert t.lower() not in text, f"a term is in the output: {t!r}"
 
 
-MODE_RE = re.compile(r"^neutrality terms: REQUIRED, sha256 [0-9a-f]{64}, generated_at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, max age \d+ h$")
+MODE_RE = re.compile(
+    r"^neutrality terms: REQUIRED, sha256 [0-9a-f]{64}, generated_at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, max age \d+ h, overlay commit [0-9a-f]{40}, sets: \S.*$"
+)
+MODE_PREFIX_RE = re.compile(r"^neutrality terms: REQUIRED, sha256 [0-9a-f]{64}, generated_at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ, max age \d+ h")
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------- a planted leak is refused, naming the rule
@@ -350,7 +417,7 @@ def test_a_clean_pr_passes_with_the_required_mode_line_and_a_fresh_sha_first(tmp
     doc = terms_doc()
     assert (
         lines[0]
-        == f"neutrality terms: REQUIRED, sha256 {doc['_header']['sha256']}, generated_at {json.loads(server.overlay[TERMS_PATH])['_header']['generated_at']}, max age 192 h"
+        == f"neutrality terms: REQUIRED, sha256 {doc['_header']['sha256']}, generated_at {json.loads(server.overlay[TERMS_PATH])['_header']['generated_at']}, max age 192 h, overlay commit {OVERLAY_SHA}, sets: {', '.join(DEFAULT_SETS)}"
     )
     assert any(
         x.startswith(
@@ -546,11 +613,17 @@ def test_the_check_only_reads_and_each_token_goes_only_where_it_belongs(tmp_path
     p = run_check(tmp_path, server)
     assert p.returncode == 1
     assert server.calls and {c[0] for c in server.calls} == {"GET"}
-    overlay_calls = [c for c in server.calls if f"/repos/{OVERLAY}/" in c[1]]
+    overlay_calls = [c for c in server.calls if c[1] == f"/repos/{OVERLAY}" or f"/repos/{OVERLAY}/" in c[1]]
     pr_calls = [c for c in server.calls if f"/repos/{REPO}/" in c[1]]
     assert overlay_calls and pr_calls and len(overlay_calls) + len(pr_calls) == len(server.calls)
     assert {c[2] for c in overlay_calls} == {SECRET} and {c[2] for c in pr_calls} == {BASE_TOKEN}
     assert SECRET not in out(p) and BASE_TOKEN not in out(p)
+    # the overlay was read through its repository, its default branch's head and its contents only
+    assert {re.sub(r"/contents/.*", "/contents/<path>", c[1]) for c in overlay_calls} == {
+        f"/repos/{OVERLAY}",
+        f"/repos/{OVERLAY}/commits/trunk",
+        f"/repos/{OVERLAY}/contents/<path>",
+    }
     # the PR was read through the pull request, commits, files and blob routes only
     kinds = {re.sub(r"[0-9a-f]{40}", "<sha>", c[1]).replace("/7", "/<n>") for c in pr_calls}
     assert kinds == {
@@ -597,9 +670,9 @@ def test_shell_text_in_the_title_body_and_commit_message_is_text_and_leaves_no_m
 
 
 def test_the_workflow_never_puts_pr_text_in_the_environment_or_a_command():
-    wf = yaml.safe_load((PUBLIC_DIR / "leak-check.yml").read_text(encoding="utf-8"))
+    wf = yaml.safe_load((WORKFLOWS / LC_FILE).read_text(encoding="utf-8"))
     step = next(s for s in wf["jobs"]["leak-check"]["steps"] if "run" in s)
-    assert step["run"] == "python3 .github/workflows/scripts/leak_check.py --max-terms-age-hours 192"
+    assert step["run"] == RUN_LINE
     assert sorted(step["env"]) == ["GITHUB_TOKEN", "LC_OVERLAY_REPO", "OVERLAY_READ_TOKEN"]
     assert not any("github.event" in str(v) for v in step["env"].values())
 
@@ -877,7 +950,7 @@ def at_age(hours):
 def test_the_workflow_passes_192_hours_and_191_passes_193_refuses_and_the_mode_line_prints_the_limit(tmp_path, server):
     set_terms(server, at_age(191))
     p = run_check(tmp_path, server)
-    assert p.returncode == 0 and p.stdout.splitlines()[0].endswith(", max age 192 h"), out(p)
+    assert p.returncode == 0 and MODE_RE.match(p.stdout.splitlines()[0]) and ", max age 192 h, overlay commit " in p.stdout.splitlines()[0], out(p)
     set_terms(server, at_age(193))
     p = run_check(tmp_path, server)
     assert p.returncode == 1 and p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (stale)", out(p)
@@ -889,7 +962,7 @@ def test_without_the_flag_the_guards_own_six_hour_limit_applies_and_the_line_say
     bare = "python3 .github/workflows/scripts/leak_check.py"
     set_terms(server, at_age(5))
     p = run_check(tmp_path, server, run_text=bare)
-    assert p.returncode == 0 and p.stdout.splitlines()[0].endswith(", max age 6 h"), out(p)
+    assert p.returncode == 0 and MODE_RE.match(p.stdout.splitlines()[0]) and ", max age 6 h, overlay commit " in p.stdout.splitlines()[0], out(p)
     set_terms(server, at_age(7))
     p = run_check(tmp_path, server, run_text=bare)
     assert p.returncode == 1 and "(stale)" in p.stdout.splitlines()[0]
@@ -944,6 +1017,8 @@ def test_the_header_states_what_the_code_does():
         "`unscannable-file`",
         "max age <N> h",
         "release_prep's required line, plus the age limit this run applied",
+        "the full id of the overlay commit",
+        "private/*.tsv",
         "--max-terms-age-hours",
         "KNOWN LIMITS",
         "spells a term differently from its pattern",
@@ -952,3 +1027,709 @@ def test_the_header_states_what_the_code_does():
         assert phrase in doc, phrase
     for stale in ("scanned as the bytes it decodes to", "It does not read the author or committer", "only `pull_request.number` is read"):
         assert stale not in doc, stale
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------- every set of the overlay is loaded
+# The rules sets are every `private/*.tsv` of the overlay, plus the terms file (required) and the contexts file (optional). The overlay is read at the head of its default branch,
+# once, and the first line names every set and the full id of that commit. Any other file under `private/`, or a selected file that cannot be read or parsed, refuses the run.
+def set_digest(rel):
+    return hashlib.sha256(rel.encode()).hexdigest()[:12]
+
+
+def printed(rel, held=()):
+    """How the output names the set at `rel`: the words of the code for its four constant files, `required set <12 hex>` for a digest-held set, else `set <12 hex>`."""
+    if rel in ("private/publish-vocabulary.tsv", "private/disclosure-denylist.tsv", TERMS_PATH, CONTEXTS_PATH):
+        return rel
+    return ("required set " if hashlib.sha256(rel.encode()).hexdigest() in held else "set ") + set_digest(rel)
+
+
+def entry_id(name, kind):
+    """How the output names an unexpected entry of private/: the first 12 hex of the sha256 of its name, and its type."""
+    return f"unexpected entry {hashlib.sha256(name.encode()).hexdigest()[:12]} ({kind})"
+
+
+def assert_no_overlay_name(p, *names):
+    """Neither a name, its stem, nor the invented term inside it is in stdout or stderr."""
+    text = out(p)
+    for name in names:
+        base = name.removeprefix("private/")
+        for form in {name, base, base.split(".")[0], base.strip(), base.removeprefix("./")} - {""}:
+            assert form not in text, f"an overlay name is printed: {form!r}"
+    assert NAME_TERM not in text
+
+
+def with_extra_set(server, name=EXTRA_SET, rows=EXTRA_ROW):
+    server.overlay[name] = rows.encode() if isinstance(rows, str) else rows
+
+
+def sets_named(line):
+    return line.split(", sets: ", 1)[1].split(", ")
+
+
+def test_a_sixth_tsv_of_the_overlay_is_loaded_and_its_rule_fires(tmp_path, server):
+    with_extra_set(server)
+    server.pr["title"] = f"about {EXTRA_TERM}"
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1, out(p)
+    assert "title  [extra-set-rule]" in listed(p), p.stdout
+    no_term(p)
+
+
+def test_the_first_line_names_every_set_by_name_and_the_full_overlay_commit(tmp_path, server):
+    with_extra_set(server)
+    server.overlay["private/neutrality-term-contexts.json"] = json.dumps({"zorp": [r"(?!(?<=\.)(?i:zorp_store)(?![A-Za-z0-9]))"]}).encode()
+    p = run_check(tmp_path, server)
+    assert p.returncode == 0, out(p)
+    first = p.stdout.splitlines()[0]
+    assert MODE_RE.match(first), first
+    assert f", overlay commit {OVERLAY_SHA}, sets: " in first, first
+    assert sets_named(first) == [printed(k) for k in sorted(k for k in server.overlay if k.endswith(".tsv"))] + [TERMS_PATH, CONTEXTS_PATH], first
+    assert printed(EXTRA_SET) in first and "zorpvocab" not in first
+    no_term(p)
+
+
+def test_the_first_line_names_the_set_that_is_added_later_with_no_code_change(tmp_path, server):
+    before = sets_named(run_check(tmp_path, server).stdout.splitlines()[0])
+    with_extra_set(server)
+    after = sets_named(run_check(tmp_path, server).stdout.splitlines()[0])
+    assert printed(EXTRA_SET) not in before and printed(EXTRA_SET) in after and set(after) - set(before) == {printed(EXTRA_SET)}
+
+
+def test_the_default_branch_head_is_read_once_and_every_read_is_at_that_commit(tmp_path, server):
+    server.overlay_branch, server.overlay_head_moves = "release-line", True  # a push lands right after the head is read
+    p = run_check(tmp_path, server)
+    assert p.returncode == 0, out(p)
+    assert f", overlay commit {OVERLAY_SHA}, sets: " in p.stdout.splitlines()[0]
+    assert [c for c in server.calls if c[1].startswith(f"/repos/{OVERLAY}/commits/")] == [("GET", f"/repos/{OVERLAY}/commits/release-line", SECRET)]
+    reads = [ref for _rel, ref in server.overlay_refs]
+    assert reads and set(reads) == {OVERLAY_SHA}, server.overlay_refs
+    assert "private" in [rel for rel, _ref in server.overlay_refs]  # the folder itself was listed, at the same commit
+
+
+@pytest.mark.parametrize("bad", ["", "abc", "Z" * 40, "ab" * 21])
+def test_an_overlay_head_that_is_not_a_full_commit_id_refuses_the_run(tmp_path, server, bad):
+    server.overlay_sha = bad
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1 and p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (overlay-unreadable)", out(p)
+    assert not any("/pulls/" in c[1] for c in server.calls)
+
+
+UNEXPECTED = {
+    "a text file": (lambda s: s.overlay.update({"private/notes.txt": b"CONTENTS-OF-THE-NOTES"}), "notes.txt", "file"),
+    "a backup of a rules file": (lambda s: s.overlay.update({"private/publish-vocabulary.tsv.bak": VOCAB.encode()}), "publish-vocabulary.tsv.bak", "file"),
+    "an upper-case extension": (lambda s: s.overlay.update({"private/extra.TSV": EXTRA_ROW.encode()}), "extra.TSV", "file"),
+    "a folder": (lambda s: s.overlay_extra_entries.update({"nested": "dir"}), "nested", "dir"),
+    "a link named like a rules file": (lambda s: s.overlay_extra_entries.update({"linked.tsv": "symlink"}), "linked.tsv", "symlink"),
+    "a backup of a file named with a private word": (lambda s: s.overlay.update({f"private/{NAME_TERM}-vocabulary.tsv.bak": VOCAB.encode()}), f"{NAME_TERM}-vocabulary.tsv.bak", "file"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(UNEXPECTED))
+def test_an_unexpected_entry_under_private_is_refused_by_a_digest_of_its_name_never_its_name_or_contents(tmp_path, server, what):
+    mutate, name, kind = UNEXPECTED[what]
+    mutate(server)
+    server.pr["title"] = f"{VOCAB_TERM} planted, but the rules never loaded"
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1, out(p)
+    assert p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (unexpected-file)", p.stdout
+    assert entry_id(name, kind) in out(p) and "CONTENTS-OF-THE-NOTES" not in out(p)
+    assert_no_overlay_name(p, name)
+    assert not any("/pulls/" in c[1] for c in server.calls)
+    no_term(p)
+
+
+def test_an_entry_type_the_listing_makes_up_is_not_printed(tmp_path, server):
+    server.overlay_extra_entries.update({"odd": "glarbnik-kind"})
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1 and entry_id("odd", "other") in out(p), out(p)
+    assert_no_overlay_name(p, "odd", "glarbnik-kind")
+
+
+def test_a_run_with_a_set_named_after_a_private_word_is_green_and_prints_the_set_only_by_digest(tmp_path, server):
+    name = f"private/{NAME_TERM}-allowlist.tsv"
+    with_extra_set(server, name=name)
+    p = run_check(tmp_path, server)
+    assert p.returncode == 0, out(p)
+    first = p.stdout.splitlines()[0]
+    scope = next(x for x in p.stdout.splitlines() if x.startswith("leak-check scope:"))
+    assert f"set {set_digest(name)}" in sets_named(first) and f"set {set_digest(name)}: rules=1 rows=1 sha256=" in scope, p.stdout
+    assert_no_overlay_name(p, name)
+
+
+NEAR_SPELLINGS = {"a trailing space": "zorpheld.tsv ", "a leading dot-slash": "./zorpheld.tsv", "a backup": "zorpheld.tsv.bak", "a decomposed spelling": "zorphe\u0301ld.tsv"}
+
+
+@pytest.mark.parametrize("what", sorted(NEAR_SPELLINGS))
+def test_a_near_spelling_of_a_digest_held_name_is_refused_by_a_digest_of_the_entry_name(tmp_path, server, what):
+    held_overlay(server)
+    name = NEAR_SPELLINGS[what]
+    server.overlay_extra_entries[name] = "file"  # an entry of the listing (the listing is the fake's own, so a name with a slash can be one)
+    p = run_check(tmp_path, server, base=make_base(tmp_path, held=HELD))
+    assert p.returncode == 1 and p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (unexpected-file)", out(p)
+    assert entry_id(name, "file") in out(p)
+    assert_no_overlay_name(p, name, HELD_A, HELD_B)
+
+
+BAD_SETS = {
+    "a row without its tabs": (b"SECRETROWTEXT with no tab characters\n", "rules-unusable"),
+    "a row whose pattern misses its control": (T.join(["abc", "xyz", "why", "n1"]).encode() + b"\n", "rules-unusable"),
+    "a file with no rows": (b"# only a comment\n", "rules-unusable"),
+    "a file that is not text": (b"\xff\xfe\x00\x01", "overlay-unreadable"),
+    "a zero-byte file": (b"", "rules-unusable"),  # the guard refuses an empty set (no rows), so the run does
+}
+
+
+@pytest.mark.parametrize("what", sorted(BAD_SETS))
+def test_a_selected_file_that_cannot_be_read_or_parsed_refuses_the_run_naming_the_set_by_digest(tmp_path, server, what):
+    body, cause = BAD_SETS[what]
+    with_extra_set(server, rows=body)
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1, out(p)
+    assert p.stdout.splitlines()[0] == f"neutrality terms: REQUIRED, REFUSED ({cause})", p.stdout
+    assert set_digest(EXTRA_SET) in out(p) and "SECRETROWTEXT" not in out(p)
+    assert_no_overlay_name(p, EXTRA_SET)
+    assert not any("/pulls/" in c[1] for c in server.calls)
+
+
+def test_an_extra_set_refused_by_the_server_with_a_status_names_the_set_by_digest(tmp_path, server):
+    with_extra_set(server)
+    server.overlay_status[EXTRA_SET] = 403
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1 and p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (overlay-unreadable)", out(p)
+    assert f"set {set_digest(EXTRA_SET)}" in out(p) and "403" in out(p)
+    assert_no_overlay_name(p, EXTRA_SET)
+
+
+@pytest.mark.parametrize("path", ["private/publish-vocabulary.tsv", "private/disclosure-denylist.tsv", TERMS_PATH])
+def test_a_missing_required_set_refuses_the_run_naming_the_file(tmp_path, server, path):
+    del server.overlay[path]
+    server.pr["title"] = f"{VOCAB_TERM} planted, but the rules never loaded"
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1, out(p)
+    assert p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (missing)", p.stdout
+    assert path in out(p)
+    assert not any("/pulls/" in c[1] for c in server.calls)
+
+
+def held_overlay(server):
+    """Add the two digest-held sets to the fake overlay: the first holds EXTRA_TERM's rule, the second another invented word's."""
+    server.overlay[HELD_A] = EXTRA_ROW.replace("extra-set-rule", "held-rule-one").encode()
+    server.overlay[HELD_B] = EXTRA_ROW.replace(EXTRA_TERM, "frobnitz").replace("extra-set-rule", "held-rule-two").encode()
+
+
+HELD = (held_digest(HELD_A), held_digest(HELD_B))
+
+
+def test_sets_required_by_digest_are_loaded_and_named_when_present(tmp_path, server):
+    held_overlay(server)
+    server.pr["title"] = f"about {EXTRA_TERM}"
+    p = run_check(tmp_path, server, base=make_base(tmp_path, held=HELD))
+    assert p.returncode == 1 and "title  [held-rule-one]" in listed(p), out(p)
+    assert {f"required set {d[:12]}" for d in HELD} <= set(sets_named(p.stdout.splitlines()[0])), p.stdout
+    assert HELD_A not in p.stdout and HELD_B not in p.stdout
+    no_term(p)
+
+
+@pytest.mark.parametrize("gone", [HELD_A, HELD_B])
+def test_a_missing_digest_held_set_refuses_the_run_naming_only_the_digest_prefix(tmp_path, server, gone):
+    held_overlay(server)
+    del server.overlay[gone]
+    server.pr["title"] = f"{VOCAB_TERM} planted, but the rules never loaded"
+    p = run_check(tmp_path, server, base=make_base(tmp_path, held=HELD))
+    assert p.returncode == 1, out(p)
+    assert p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (missing)", p.stdout
+    assert f"required set {held_digest(gone)[:12]}" in out(p) and "zorpheld" not in out(p)
+    other = HELD_B if gone == HELD_A else HELD_A
+    assert held_digest(other)[:12] not in out(p)
+    assert not any("/pulls/" in c[1] for c in server.calls)
+
+
+def test_the_shipped_digest_list_is_two_distinct_digests_and_a_run_without_them_names_each_by_prefix(tmp_path, server):
+    src = (SCRIPTS / "leak_check.py").read_text(encoding="utf-8")
+    held = re.search(r"^HELD_SET_DIGESTS = \((.*)\)$", src, re.M)
+    digests = re.findall(r'"([0-9a-f]{64})"', held.group(1))
+    assert len(digests) == 2 and digests[0] != digests[1] and held.group(1).count('"') == 4
+    p = run_check(tmp_path, server, base=make_base(tmp_path, held=None))  # the script as shipped, against an overlay that lacks both
+    assert p.returncode == 1 and p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (missing)", out(p)
+    assert all(f"required set {d[:12]}" in out(p) for d in digests), out(p)
+    assert "--require-set" not in src
+    assert set(re.findall(r"private/[A-Za-z0-9._-]+\.tsv", src)) == {"private/publish-vocabulary.tsv", "private/disclosure-denylist.tsv"}  # no other file name is in the text
+
+
+def test_no_option_adds_to_or_narrows_the_required_sets(tmp_path, server):
+    p = run_check(tmp_path, server, extra_args=" --require-set zorpvocab.tsv")
+    assert p.returncode != 0 and "unrecognized arguments" in out(p), out(p)
+
+
+def test_a_missing_optional_contexts_file_is_not_a_refusal_and_is_not_among_the_sets(tmp_path, server):
+    p = run_check(tmp_path, server)
+    assert p.returncode == 0 and "private/neutrality-term-contexts.json" not in p.stdout.splitlines()[0], out(p)
+
+
+def test_an_overlay_with_no_private_folder_refuses_the_run(tmp_path, server):
+    server.overlay_status["private"] = 404
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1 and p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (missing)", out(p)
+
+
+def fill_listing(server, entries):
+    """Make `private/` list exactly `entries` entries, every one a set the check would accept and can read."""
+    for i in range(entries - len(server.overlay)):
+        server.overlay[f"private/f{i:04d}.tsv"] = EXTRA_ROW.encode()
+
+
+def test_a_folder_listing_that_may_be_cut_short_refuses_the_run_even_when_every_entry_would_be_accepted(tmp_path, server):
+    fill_listing(server, 1000)
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1 and p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (overlay-unreadable)", out(p)
+    assert "may be cut short" in out(p) and not any("/pulls/" in c[1] for c in server.calls)
+
+
+def test_a_folder_listing_one_short_of_the_limit_is_read_in_full(tmp_path, server):
+    fill_listing(server, 999)
+    p = run_check(tmp_path, server)
+    assert p.returncode == 0 and len(sets_named(p.stdout.splitlines()[0])) == 999, out(p)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------- the text digest
+def lc_module():
+    """The script as a module (its one import, gh_api, sits beside it)."""
+    sys.path.insert(0, str(SCRIPTS))
+    try:
+        spec = importlib.util.spec_from_file_location("lc_digest_under_test", str(SCRIPTS / "leak_check.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.path.remove(str(SCRIPTS))
+
+
+def digest(title, body):
+    return lc_module().pr_text_sha256(title, body)
+
+
+def test_the_digest_is_sha256_over_the_title_one_lf_and_the_body_with_a_known_vector():
+    assert digest("T", "B") == "e1725446192b97dc9f6faa7e5c3ebe3960b960b7947a6c0981f69aa6f6af6ce6"  # printf 'T\nB' | shasum -a 256
+    assert digest("T", "B") == hashlib.sha256(b"T\nB").hexdigest()
+
+
+def test_a_null_body_counts_as_the_empty_string_and_the_lf_is_still_there():
+    assert digest("T", None) == digest("T", "") == "678f81a714fbc72030f82f9980054d5cf90e6f041a367f7da2f35b0f7dafb0e5"
+    assert digest("T", None) != hashlib.sha256(b"T").hexdigest()
+
+
+def test_the_digest_keeps_crlf_and_does_not_normalise_newlines():
+    assert digest("a", "x\r\ny") == "61226d9f0b055f1feb0503ebc23b9f5786035823cadc581021c353e1d70efbca"
+    assert digest("a", "x\r\ny") != digest("a", "x\ny")
+    assert digest("a\r\nb", "c") == hashlib.sha256(b"a\r\nb\nc").hexdigest()
+
+
+def test_the_digest_does_not_trim_the_title_or_the_body():
+    assert digest("a", "x\n") == "7a0e624fe91589d1deb4c2eb4dd23be329140728ca8c8571bcdc13124cf0f5a2" != digest("a", "x")
+    assert digest("a", "  x  ") == "728ab44eb2711a24d58b39d0e9fbbb477cd78b6568a454136adcb1d70b2e08fa"
+    assert digest(" a ", "x") == hashlib.sha256(b" a \nx").hexdigest() != digest("a", "x")
+    assert digest("a", "\n") != digest("a", "")
+
+
+def test_the_digest_is_over_utf8_bytes_with_no_unicode_normalisation():
+    assert digest("é", "B") == "37bbc32f2cd69f47ba350456a30a9fe81302e250efc23976725deefe52668988"
+    assert digest("é", "B") == "b114c700a0a1cd2f00ce630e7ffbf5140a79bb4530a050e5c9220a8cf0a9288c" != digest("é", "B")
+
+
+def test_a_lone_surrogate_raises_the_error_the_docstring_names():
+    mod = lc_module()
+    assert "UnicodeEncodeError" in mod.pr_text_sha256.__doc__
+    for title, body in (("a\ud800", "B"), ("T", "b\udfff")):
+        with pytest.raises(UnicodeEncodeError):
+            mod.pr_text_sha256(title, body)
+
+
+def test_the_digest_refuses_a_title_or_body_that_is_not_text():
+    mod = lc_module()
+    for title, body in ((None, "B"), (b"T", "B"), ("T", b"B"), ("T", 5)):
+        with pytest.raises(TypeError):
+            mod.pr_text_sha256(title, body)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------- the digest OUTPUT (the shared workflow's `pr_text_sha256`)
+# The script appends exactly one line, `pr_text_sha256=<64 hex>`, to the file GITHUB_OUTPUT names, and only on a GREEN run: after the title and body were read in full (the pull
+# request's reads all succeeded and the head did not move) and scanned with no finding. A refusal and a red run write NOTHING (the output then reads as the empty string, which
+# equals no digest of a re-read, since a digest is always 64 hex). The digest is pr_text_sha256 of the title and body of the FIRST read, the text the scan used.
+DIGEST_LINE = re.compile(r"pr_text_sha256=[0-9a-f]{64}\n")
+BOTH_FILES = [LC_FILE, SHARED_FILE]
+
+
+def run_with_output(tmp_path, server, file=SHARED_FILE, **kw):
+    """-> (the process, the text the script wrote to GITHUB_OUTPUT or None when it did not create the file)."""
+    target = tmp_path / "gh_output"
+    p = run_check(tmp_path, server, run_text=workflow_run_text(file), extra_env={"GITHUB_OUTPUT": str(target)}, **kw)
+    return p, (target.read_text(encoding="utf-8") if target.exists() else None)
+
+
+@pytest.mark.parametrize("file", BOTH_FILES)
+def test_the_digest_output_equals_the_digest_of_the_title_and_body_that_were_scanned(tmp_path, server, file):
+    server.pr["title"], server.pr["body"] = "a clean title", "a clean body\r\nwith a CRLF and trailing spaces   \n"
+    p, written = run_with_output(tmp_path, server, file)
+    assert p.returncode == 0, out(p)
+    assert written == f"pr_text_sha256={digest('a clean title', server.pr['body'])}\n", written
+    assert DIGEST_LINE.fullmatch(written) and written.count("\n") == 1
+    assert written.strip().split("=")[1] not in p.stdout, "the digest is an output, not a log line"
+    print("digest output == pr_text_sha256(title, body):", written.strip())
+
+
+def test_the_digest_output_follows_an_edit_and_does_not_normalise_line_endings_or_trailing_space(tmp_path, server):
+    server.pr["body"] = "line one\nline two"
+    first = run_with_output(tmp_path / "a", server)[1] if (tmp_path / "a").mkdir() is None else None
+    server.pr["body"] = "line one\nline two (edited)"
+    second = run_with_output(tmp_path / "b", server)[1] if (tmp_path / "b").mkdir() is None else None
+    server.pr["body"] = "line one\r\nline two   "
+    crlf = run_with_output(tmp_path / "c", server)[1] if (tmp_path / "c").mkdir() is None else None
+    assert first == f"pr_text_sha256={digest('a clean title', 'line one' + chr(10) + 'line two')}\n"
+    assert second == f"pr_text_sha256={digest('a clean title', 'line one' + chr(10) + 'line two (edited)')}\n" and second != first
+    assert crlf == f"pr_text_sha256={digest('a clean title', 'line one' + chr(13) + chr(10) + 'line two   ')}\n" and crlf != first
+
+
+DIGEST_VECTORS = (  # the cross-repository contract (SDLC.md): literal title, literal body, then the hex. A change to the function goes red here, in the same PR as the new vectors.
+    ("T", "B", "e1725446192b97dc9f6faa7e5c3ebe3960b960b7947a6c0981f69aa6f6af6ce6"),
+    ("T", None, "678f81a714fbc72030f82f9980054d5cf90e6f041a367f7da2f35b0f7dafb0e5"),
+    ("a", "x\r\ny", "61226d9f0b055f1feb0503ebc23b9f5786035823cadc581021c353e1d70efbca"),
+)
+
+
+@pytest.mark.parametrize(("title", "body", "hexdigest"), DIGEST_VECTORS)
+def test_the_digest_contract_vectors_are_pinned(title, body, hexdigest):
+    assert digest(title, body) == hexdigest
+
+
+def test_a_null_body_and_an_empty_body_give_the_same_digest_output(tmp_path, server):
+    server.pr["body"] = None
+    (tmp_path / "n").mkdir()
+    null = run_with_output(tmp_path / "n", server)[1]
+    server.pr["body"] = ""
+    (tmp_path / "e").mkdir()
+    empty = run_with_output(tmp_path / "e", server)[1]
+    assert null == empty == f"pr_text_sha256={digest('a clean title', '')}\n"
+
+
+def test_the_digest_output_is_over_the_text_that_was_scanned_not_a_later_read_of_the_title(tmp_path, server):
+    """A title edit lands right after the first read: the scan used the first title, so the digest is of that one (the consumer's own re-read then differs and the consumer refuses)."""
+    server.title_after_first_read = "a title edited during the run"
+    p, written = run_with_output(tmp_path, server)
+    assert p.returncode == 0, out(p)
+    assert written == f"pr_text_sha256={digest('a clean title', 'a clean body')}\n", written
+    assert written != f"pr_text_sha256={digest('a title edited during the run', 'a clean body')}\n"
+
+
+def test_the_digest_output_holds_one_key_and_nothing_else_in_the_file(tmp_path, server):
+    target = tmp_path / "gh_output"
+    target.write_text("earlier=step-wrote-this\n", encoding="utf-8")  # the runner's file is shared by the steps: ours appends one line and leaves the rest
+    p = run_check(tmp_path, server, run_text=workflow_run_text(SHARED_FILE), extra_env={"GITHUB_OUTPUT": str(target)})
+    assert p.returncode == 0, out(p)
+    lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
+    assert lines[0] == "earlier=step-wrote-this\n" and len(lines) == 2 and DIGEST_LINE.fullmatch(lines[1]), lines
+
+
+REFUSALS_AND_RED = {
+    "a planted leak in the title (the run is red)": lambda s: s.pr.update(title="about quillworks"),
+    "a planted leak in the body (the run is red)": lambda s: s.pr.update(body="about marblefoundry"),
+    "the head moved while the lists were read": lambda s: setattr(s, "move_head_after_files", True),
+    "more files than the list returns": lambda s: setattr(s, "changed_files_override", 3001),
+    "an unreadable file (unscannable, red)": lambda s: s.unreadable_blobs.add("src/a.py"),
+    "terms older than the limit": lambda s: s.overlay.update({TERMS_PATH: json.dumps(at_age(193)).encode()}),
+    "an overlay the token cannot read": lambda s: setattr(s, "overlay_status", {"private": 403}),
+}
+
+
+@pytest.mark.parametrize("what", sorted(REFUSALS_AND_RED))
+def test_the_digest_output_is_written_on_no_refusal_and_no_red_run(tmp_path, server, what):
+    REFUSALS_AND_RED[what](server)
+    p, written = run_with_output(tmp_path, server)
+    assert p.returncode == 1, out(p)
+    assert written is None, f"GITHUB_OUTPUT was written on a failing run: {written!r}"
+    print("no output on:", what)
+
+
+def test_a_missing_secret_refuses_and_writes_no_digest_output(tmp_path, server):
+    p, written = run_with_output(tmp_path, server, secret="")
+    assert p.returncode == 1 and written is None, out(p)
+
+
+def test_a_title_with_a_lone_surrogate_cannot_be_hashed_so_the_run_refuses_and_writes_nothing(tmp_path, server):
+    server.pr["title"] = "a title with \ud800 in it"
+    p, written = run_with_output(tmp_path, server)
+    assert p.returncode == 1 and written is None, out(p)
+    assert "Traceback" not in out(p) and "pr-text-unhashable" in out(p), out(p)
+
+
+def test_a_run_with_no_output_file_named_is_green_and_writes_nothing_anywhere(tmp_path, server):
+    p = run_check(tmp_path, server)  # GITHUB_OUTPUT is not in the environment (a local run)
+    assert p.returncode == 0, out(p)
+    assert not (tmp_path / "gh_output").exists()
+
+
+def test_the_script_names_github_output_once_and_writes_the_digest_after_the_scan_and_after_the_findings_return():
+    """The static half of the pin: one place writes the output, it is called from run() after scan_pr and after the `if findings:` branch has returned (the dynamic half is above)."""
+    import ast
+
+    src = (SCRIPTS / "leak_check.py").read_text(encoding="utf-8")
+    assert len(re.findall(r"GITHUB_OUTPUT", src.split('"""', 2)[2])) == 1, "GITHUB_OUTPUT is named in more than one place of the code"
+    run_fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "run")
+    calls = {c.func.id: c.lineno for c in ast.walk(run_fn) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+    returns_on_findings = next(n for n in ast.walk(run_fn) if isinstance(n, ast.If) and ast.unparse(n.test) == "findings")
+    assert "write_digest_output" in calls, "run() never writes the digest output"
+    assert calls["write_digest_output"] > calls["scan_pr"] and calls["write_digest_output"] > max(n.lineno for n in ast.walk(returns_on_findings) if hasattr(n, "lineno")), calls
+
+
+def test_a_digest_output_file_that_cannot_be_written_refuses_the_run_and_names_the_cause(tmp_path, server):
+    target = tmp_path / "a-folder-not-a-file"
+    target.mkdir()
+    p = run_check(tmp_path, server, run_text=workflow_run_text(SHARED_FILE), extra_env={"GITHUB_OUTPUT": str(target)})
+    assert p.returncode == 1 and "output-unwritable" in out(p) and "RESULT: green" not in p.stdout, out(p)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------- the two workflow files run the same scan (the shared leak check's fixed list of pieces)
+# THE FIXED LIST. The shared workflow runs every piece below, and so does leak-check.yml: both are checked against this one list. A change to the list (a piece added, dropped or renamed) is
+# made here, in the same PR as the change to the scan, and updates the checks below with it (SDLC.md, the rule on the shared leak check's scan pieces). Each piece is carried by the script
+# step of the file (what it runs and what it is given) and by the script's own code; a piece is MISSING from a file when either half is gone.
+SCAN_PIECES = (
+    "private terms of every overlay rules set",
+    "neutrality terms",
+    "builtin rules, mac-address included",
+    "planted control",
+)
+
+
+def script_step(wf):
+    job = wf["jobs"]["leak-check"]
+    return next(x for x in job["steps"] if "run" in x), job["steps"][0]
+
+
+def missing_pieces(workflow_text, script_src, guard_src):
+    """-> the SCAN_PIECES that a workflow file (its text) does not run, given the script's and the guard's source: each piece needs its half in the file's script step and its half in the code."""
+    wf = yaml.safe_load(workflow_text)
+    step, checkout = script_step(wf) if any("run" in x for x in wf["jobs"]["leak-check"]["steps"]) else ({}, {})
+    run, env = str(step.get("run", "")), step.get("env") or {}
+    runs_script = run.startswith("python3 .github/workflows/scripts/leak_check.py")
+    file_side = {
+        SCAN_PIECES[0]: runs_script and env.get("OVERLAY_READ_TOKEN") == "${{ secrets.OVERLAY_READ_TOKEN }}" and bool(env.get("LC_OVERLAY_REPO")),
+        SCAN_PIECES[1]: runs_script and run == RUN_LINE,
+        SCAN_PIECES[2]: runs_script and str(checkout.get("uses", "")).startswith("actions/checkout@"),
+        SCAN_PIECES[3]: runs_script,
+    }
+    code_side = {
+        SCAN_PIECES[0]: "def select_sets(" in script_src and "RULES_SET_NAME" in script_src and "load_overlay_rules(" in script_src,
+        SCAN_PIECES[1]: 'TERMS_SET = "private/neutrality-terms.json"' in script_src and "--max-terms-age-hours" in script_src,
+        SCAN_PIECES[2]: 'Rule("mac-address"' in guard_src and "def load_guard(" in script_src,
+        SCAN_PIECES[3]: "def planted_control_failures(" in script_src and 'raise Refusal("controls-failed"' in script_src,
+    }
+    return [name for name in SCAN_PIECES if not (file_side[name] and code_side[name])]
+
+
+def real_sources():
+    return (SCRIPTS / "leak_check.py").read_text(encoding="utf-8"), GUARD.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("file", BOTH_FILES)
+def test_each_workflow_file_runs_every_piece_of_the_fixed_scan_list(file):
+    script_src, guard_src = real_sources()
+    assert missing_pieces((WORKFLOWS / file).read_text(encoding="utf-8"), script_src, guard_src) == [], file
+
+
+def test_the_fixed_list_is_the_four_pieces_the_shared_workflow_names():
+    assert SCAN_PIECES == ("private terms of every overlay rules set", "neutrality terms", "builtin rules, mac-address included", "planted control")
+
+
+def drop(old, new=""):
+    return lambda text: (text.replace(old, new, 1) if old in text else pytest.fail(f"the plant's text is not in the file: {old!r}"))
+
+
+def on_run_line(old, new=""):
+    """The edit applied to the `run:` line of the script step only (the header comments of a file may quote the same words)."""
+
+    def edit(text):
+        line = next(x for x in text.splitlines(keepends=True) if x.startswith("        run: "))
+        assert old in line, f"the plant's text is not in the run line: {old!r}"
+        return text.replace(line, line.replace(old, new, 1), 1)
+
+    return edit
+
+
+WORKFLOW_PIECE_REMOVALS = {
+    "the overlay token is no longer given to the script": (drop("          OVERLAY_READ_TOKEN: ${{ secrets.OVERLAY_READ_TOKEN }}\n"), {SCAN_PIECES[0]}),
+    "the overlay repository is no longer named": (drop("          LC_OVERLAY_REPO: 740Dave/factlattice-deploy\n"), {SCAN_PIECES[0]}),
+    "the age limit option is removed": (on_run_line(" --max-terms-age-hours 192"), {SCAN_PIECES[1]}),
+    "the age limit is loosened": (on_run_line("--max-terms-age-hours 192", "--max-terms-age-hours 999999"), {SCAN_PIECES[1]}),
+    "the checkout step is removed (no guard to load)": (lambda t: re.sub(r"      - uses: actions/checkout.*?persist-credentials: false\n", "", t, count=1, flags=re.S), {SCAN_PIECES[2]}),
+    "the script step runs another script": (on_run_line("scripts/leak_check.py", "scripts/other.py"), set(SCAN_PIECES)),
+    "the script step is replaced by an echo": (lambda t: re.sub(r"        run: python3 .*\n", "        run: echo hi\n", t, count=1), set(SCAN_PIECES)),
+}
+
+
+@pytest.mark.parametrize("file", BOTH_FILES)
+@pytest.mark.parametrize("what", sorted(WORKFLOW_PIECE_REMOVALS))
+def test_a_workflow_copy_with_one_piece_removed_fails_the_comparison_and_names_the_piece(file, what):
+    edit, expected = WORKFLOW_PIECE_REMOVALS[what]
+    script_src, guard_src = real_sources()
+    text = (WORKFLOWS / file).read_text(encoding="utf-8")
+    assert missing_pieces(text, script_src, guard_src) == [], "the control (the unchanged file) must pass first"
+    missing = missing_pieces(edit(text), script_src, guard_src)
+    assert set(missing) == expected, (what, missing)
+    print(f"RED {file}: {what} -> missing {missing}")
+
+
+CODE_PIECE_REMOVALS = {
+    "the rules-set selection is gone": ("script", "def select_sets(", "def select_sets_gone(", {SCAN_PIECES[0]}),
+    "the terms file constant is gone": ("script", 'TERMS_SET = "private/neutrality-terms.json"', 'TERMS_SET = "private/other.json"', {SCAN_PIECES[1]}),
+    "the mac-address builtin is gone": ("guard", 'Rule("mac-address"', 'Rule("mac-gone"', {SCAN_PIECES[2]}),
+    "the planted control is gone": ("script", "def planted_control_failures(", "def planted_control_gone(", {SCAN_PIECES[3]}),
+    "a failed control no longer refuses": ("script", 'raise Refusal("controls-failed"', 'raise Refusal("other"', {SCAN_PIECES[3]}),
+}
+
+
+@pytest.mark.parametrize("what", sorted(CODE_PIECE_REMOVALS))
+def test_a_code_copy_with_one_piece_removed_fails_the_comparison_for_both_files_naming_the_piece(what):
+    which, old, new, expected = CODE_PIECE_REMOVALS[what]
+    script_src, guard_src = real_sources()
+    assert old in (script_src if which == "script" else guard_src), old
+    mutated = (script_src.replace(old, new, 1), guard_src) if which == "script" else (script_src, guard_src.replace(old, new, 1))
+    for file in BOTH_FILES:
+        missing = missing_pieces((WORKFLOWS / file).read_text(encoding="utf-8"), *mutated)
+        assert set(missing) == expected, (file, what, missing)
+
+
+def test_the_shared_file_script_step_is_the_leak_check_script_step_beside_its_input_and_its_id():
+    lc, shared = (yaml.safe_load((WORKFLOWS / f).read_text(encoding="utf-8")) for f in BOTH_FILES)
+    (lc_step, lc_co), (sh_step, sh_co) = script_step(lc), script_step(shared)
+    assert lc_step["run"] == sh_step["run"] == RUN_LINE
+    assert sh_step["name"] == lc_step["name"]
+    assert {k: v for k, v in sh_step["env"].items() if k != "ALLOWED_TERMS"} == lc_step["env"]
+    assert sh_step["env"]["ALLOWED_TERMS"] == "${{ inputs.allowed_terms }}" and sh_step["id"] == "scan" and "id" not in lc_step
+    assert lc_co["uses"] == sh_co["uses"] and sh_co["with"] == {"repository": "${{ job.workflow_repository }}", "ref": "${{ job.workflow_sha }}", "persist-credentials": False}
+    for wf in (lc, shared):
+        assert wf["jobs"]["leak-check"]["runs-on"] == "ubuntu-latest" and wf["jobs"]["leak-check"]["environment"] == "leak-check"
+        assert wf["jobs"]["leak-check"]["permissions"] == {"contents": "read", "pull-requests": "read"}
+
+
+@pytest.mark.parametrize("file", BOTH_FILES)
+def test_the_run_line_of_each_workflow_file_is_pinned_exactly(file):
+    """The one run line, character for character: 999999 hours, a missing option, a second option or a shell tail is red (the lint accepts any numeric option; this pins the value)."""
+    assert workflow_run_text(file) == RUN_LINE, (file, workflow_run_text(file))
+    wf = yaml.safe_load((WORKFLOWS / file).read_text(encoding="utf-8"))
+    assert sum(1 for x in wf["jobs"]["leak-check"]["steps"] if "run" in x) == 1 and len(wf["jobs"]) == 1
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------- a digest-held set is never printed by name
+# The log of a public repository's CI is public, so a set whose required status is held by digest is printed, everywhere, as `required set <first 12 hex of its digest>`: on the first
+# line, in the scope line and in every refusal. A plain-named set keeps its path. Each output path below is pinned with the invented names HELD_A and HELD_B.
+def assert_held_not_named(p, which=(HELD_A, HELD_B)):
+    for name in which:
+        for form in (name, name.removeprefix("private/"), name.removesuffix(".tsv")):
+            assert form not in out(p), f"a digest-held set is printed by name: {form!r}"
+
+
+def test_the_first_line_names_a_digest_held_set_by_its_prefix_and_a_plain_set_by_its_path(tmp_path, server):
+    held_overlay(server)
+    with_extra_set(server)
+    p = run_check(tmp_path, server, base=make_base(tmp_path, held=HELD))
+    assert p.returncode == 0, out(p)
+    names = sets_named(p.stdout.splitlines()[0])
+    assert printed(EXTRA_SET) in names and f"required set {HELD[0][:12]}" in names and f"required set {HELD[1][:12]}" in names, names
+    assert len(names) == len(DEFAULT_SETS) + 3
+    assert_held_not_named(p)
+
+
+def test_the_scope_line_and_the_counts_never_print_a_digest_held_set_by_name(tmp_path, server):
+    held_overlay(server)
+    server.pr["title"] = f"about {EXTRA_TERM} and frobnitz"
+    p = run_check(tmp_path, server, base=make_base(tmp_path, held=HELD))
+    assert p.returncode == 1, out(p)
+    scope = next(x for x in p.stdout.splitlines() if x.startswith("leak-check scope:"))
+    assert f"required set {HELD[0][:12]}: rules=1 rows=1 sha256=" in scope and f"required set {HELD[1][:12]}: rules=1 rows=1 sha256=" in scope, scope
+    assert "title  [held-rule-one]" in listed(p) and "title  [held-rule-two]" in listed(p)
+    assert_held_not_named(p)
+
+
+HELD_FAULTS = {
+    "a row without its tabs": (lambda s, n: s.overlay.update({n: b"SECRETROWTEXT with no tabs\n"}), "rules-unusable"),
+    "a file with no rows": (lambda s, n: s.overlay.update({n: b"# only a comment\n"}), "rules-unusable"),
+    "a file that is not text": (lambda s, n: s.overlay.update({n: b"\xff\xfe\x00\x01"}), "overlay-unreadable"),
+    "a status other than 200": (lambda s, n: s.overlay_status.update({n: 403}), "overlay-unreadable"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(HELD_FAULTS))
+@pytest.mark.parametrize("name", [HELD_A, HELD_B])
+def test_a_refusal_about_a_digest_held_set_names_it_by_prefix_only(tmp_path, server, what, name):
+    held_overlay(server)
+    mutate, cause = HELD_FAULTS[what]
+    mutate(server, name)
+    p = run_check(tmp_path, server, base=make_base(tmp_path, held=HELD))
+    assert p.returncode == 1 and p.stdout.splitlines()[0] == f"neutrality terms: REQUIRED, REFUSED ({cause})", out(p)
+    assert f"required set {held_digest(name)[:12]}" in out(p), out(p)
+    assert "SECRETROWTEXT" not in out(p)
+    assert_held_not_named(p)
+
+
+def test_a_folder_entry_that_is_not_a_file_and_is_named_like_a_digest_held_set_is_named_by_prefix(tmp_path, server):
+    held_overlay(server)
+    del server.overlay[HELD_A]
+    server.overlay_extra_entries.update({HELD_A.removeprefix("private/"): "dir"})
+    p = run_check(tmp_path, server, base=make_base(tmp_path, held=HELD))
+    assert p.returncode == 1 and p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (unexpected-file)", out(p)
+    assert entry_id(HELD_A.removeprefix("private/"), "dir") in out(p)
+    assert_held_not_named(p, (HELD_A,))
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------- three tests the loader's reviews left owed
+def test_a_red_run_with_a_set_named_after_a_private_word_never_prints_the_name_and_prints_the_digest_prefix(tmp_path, server):
+    name = f"private/{NAME_TERM}-allowlist.tsv"
+    with_extra_set(server, name=name)
+    server.pr["title"] = f"fix the {VOCAB_TERM} case"  # a finding from a built-in set, with the odd-named set loaded beside it
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1, out(p)
+    assert "title  [vocab-vendor]" in listed(p), out(p)
+    assert f"set {set_digest(name)}" in sets_named(p.stdout.splitlines()[0]), p.stdout
+    assert f"set {set_digest(name)}: rules=1 rows=1 sha256=" in out(p)
+    assert_no_overlay_name(p, name)  # the name, its stem and the private word, on stdout and on stderr
+
+
+MAX_UNEXPECTED = 10  # the most unexpected entries the refusal lists by identifier; the rest are a count
+
+
+def test_more_than_the_listed_number_of_unexpected_entries_prints_the_tail_as_a_count_and_no_name(tmp_path, server):
+    names = [f"{NAME_TERM}-stray-{i:02d}.txt" for i in range(MAX_UNEXPECTED + 3)]
+    for n in names:
+        server.overlay_extra_entries[n] = "file"
+    p = run_check(tmp_path, server)
+    assert p.returncode == 1 and p.stdout.splitlines()[0] == "neutrality terms: REQUIRED, REFUSED (unexpected-file)", out(p)
+    assert f"holds {len(names)} entr(ies)" in out(p) and " and 3 more;" in out(p), out(p)
+    shown = sorted({entry_id(n, "file") for n in names})[:MAX_UNEXPECTED]
+    assert all(s in out(p) for s in shown)
+    assert out(p).count("unexpected entry ") == MAX_UNEXPECTED  # the tail is a number, not a list
+    assert_no_overlay_name(p, *names)
+    assert "stray" not in out(p)
+
+
+CONSTANT_CASE_VARIANTS = {
+    "the vocabulary file": "private/Publish-Vocabulary.tsv",
+    "the denylist file": "private/DISCLOSURE-DENYLIST.tsv",
+    "the terms file": "private/Neutrality-Terms.json",
+    "the contexts file": "private/NEUTRALITY-TERM-CONTEXTS.json",
+}
+
+
+@pytest.mark.parametrize("what", sorted(CONSTANT_CASE_VARIANTS))
+def test_a_case_variant_of_a_constant_path_is_printed_by_digest_and_never_as_its_listing_string(tmp_path, server, what):
+    name = CONSTANT_CASE_VARIANTS[what]
+    stem = name.removeprefix("private/")
+    if name.endswith(".tsv"):
+        with_extra_set(server, name=name, rows=EXTRA_ROW)  # a plain extra rules set: loaded, and printed as a digest
+        want = f"set {set_digest(name)}"
+    else:
+        server.overlay_extra_entries[stem] = "file"  # not a selected file at all: an unexpected entry
+        want = entry_id(stem, "file")
+    p = run_check(tmp_path, server)
+    assert want in out(p), out(p)
+    # the case-preserving spellings: the constant the code prints for its own file is the lower-case one, so these can only be the listing's
+    for form in (name, stem, stem.split(".")[0]):
+        assert form not in out(p), f"a listing string is printed: {form!r}"

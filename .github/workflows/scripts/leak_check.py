@@ -10,20 +10,36 @@ HOW A FILE IS READ. UTF-8 (a byte order mark is dropped) and UTF-16 or UTF-32 wi
 `unscannable-file`, and so is a file the API did not return, a file over MAX_BLOB_BYTES, a compressed file or an archive (recognised by its first bytes), bytes that are not valid
 UTF-8, and text holding a NUL byte (which includes UTF-16 with no mark). A binary or an image added by a PR therefore keeps the check red. The scope line counts them.
 
-WHAT IT CHECKS WITH: the rules of tools/disclosure_guard.py of the BASE checkout (its structural rules, the private vocabulary and denylist, and the generated
+WHAT IT CHECKS WITH: the rules of tools/disclosure_guard.py of the BASE checkout (its structural rules, EVERY rules set of the overlay, and the generated
 neutrality terms), loaded by the guard's own readers and run through the guard's own controls (every rule fires on its own control, or the run is refused). The
 private rules live in a private overlay repository and are read through the API with ONE read-only token, the secret named OVERLAY_READ_TOKEN of the environment `leak-check`, which only this workflow's one job names (the comment workflow holds its own copy of a secret of the same name in its own environment `comment-containment`).
+THE RULES SETS are every file `private/*.tsv` of the overlay (each read by the guard's own row reader), plus `private/neutrality-terms.json` (required) and
+`private/neutrality-term-contexts.json` (optional). The overlay is read at the head of its default branch, resolved once when the run starts; every read is at that commit.
+The required minimum is held here (REQUIRED_SETS and HELD_SET_DIGESTS; no option changes it): a run in which any of them is missing refuses, naming it by its identifier (below). Any OTHER
+entry of `private/`, and any selected file that cannot be read or parsed, refuses the run, naming it by an identifier and never its contents. A caller cannot name or narrow the sets.
+NO NAME TAKEN FROM THE OVERLAY'S LISTING IS EVER PRINTED (a file name there can hold a private word, and the log of a public repository is public). A set is printed as `set <first 12 hex of
+the sha256 of its overlay path>` (`required set <...>` when its required status is held by digest), an unexpected entry as `unexpected entry <first 12 hex of the sha256 of its name> (<type>)`; the
+only names printed are the four constants of this code (CODE_NAMES).
 A rule's name is printed in every finding. A name from an overlay row that is matched by any loaded rule refuses the run (cause `rule-name-unsafe`, with a count and no name);
 the fixed names of the built-in and the generated rules are not checked, being text of the base code. A row refused at load is reported without its name.
 
+ALLOWED TERMS (the maintainers' ruling of 2026-11-27). The environment variable ALLOWED_TERMS holds a JSON list of entries `{"word", "families", "citation"}`: exact public words whose own findings are
+suppressed AFTER matching. Every rule, the builtins included, runs on the unchanged text. A finding is suppressed only when every match of its rule on the line is a span that is EXACTLY one allowed word, in the
+listed spelling (case-sensitive), whole under the word rule (a word is made of letters, digits, hyphens and underscores; a dot, a slash or a space is a boundary, but a span that continues across a dot is longer than
+the word and is never suppressed), and the rule's family (its name) is one pinned for that word. A builtin rule (its `source` is `builtin`), a family that is not on PINNABLE_FAMILIES, a rule whose family cannot be told
+and a finding with a longer match of the same rule (searched on the whole line, from inside the span to its end, up to MAX_TOKEN_SCAN characters from the span's start) are never suppressed. Neither is a finding of an overlay row whose own pattern holds a lookahead or lookbehind (the author made context part of the term; found by walking the parsed pattern, and an unparsable pattern counts as holding one); the lookarounds the guard adds around a generated id are not examined, but the overlay's contexts table is authored regex too: a generated rule whose id has a context fragment holding a POSITIVE lookahead or lookbehind at any depth (or one that cannot be parsed) is never suppressed, while a negative one only removes matches and does not matter. On every run the list is linted against every loaded rule: a word's own findings may fall only in the families pinned for it, no pin may name a family that
+can never be pinned, the pin for the product-name family is held to the closed list of PRODUCT_NAME_PINS, and each citation must be well formed. A list that fails is a refusal (cause `allowed-terms-lint`) that names the
+entry's index and the family, never the word; a list of the wrong shape is a refusal (cause `allowed-terms`). A suppression prints counts per family, never a word. The variable absent, or the list empty, suppresses nothing.
+
 FAIL CLOSED. The neutrality terms are REQUIRED. The run FAILS (exit 1, a message naming the cause, never a term) when: the secret is absent or empty; the overlay cannot be read
-(a refused token, a network error); the vocabulary, the denylist or the terms file is absent, empty, unreadable or has a row the guard refuses; the terms file is older than the
+(a refused token, a network error); a required set or the terms file is absent, or any set is empty, unreadable or has a row the guard refuses; an entry of `private/` that is not a selected file; the terms file is older than the
 limit this run applies (`--max-terms-age-hours`, 192 in the workflow; the guard's own 6 hours when the option is absent), future-dated, partial, unparsable or fails its sha256;
 a rule name is unsafe (above); the guard's controls fail; the event does not name a PR number and head sha; the head moved; the PR cannot be read in full (the API's own caps on
 files and commits are not hidden: a count that disagrees with the PR's own count refuses). It never passes because nothing was checked.
 
-THE FIRST LINE is the mode line, printed on every run, a refusal included: `neutrality terms: REQUIRED, sha256 <sha>, generated_at <time>, max age <N> h` once the terms file
-is usable and fresh (release_prep's required line, plus the age limit this run applied), `neutrality terms: REQUIRED, REFUSED (<cause>)` otherwise. It never reads NOT REQUIRED.
+THE FIRST LINE is the mode line, printed on every run, a refusal included: `neutrality terms: REQUIRED, sha256 <sha>, generated_at <time>, max age <N> h, overlay commit
+<40 hex>, sets: <identifier>, <identifier>, ...` once the terms file is usable and fresh (release_prep's required line, plus the age limit this run applied, plus
+the full id of the overlay commit the run read and every set loaded, each by the identifier above), `neutrality terms: REQUIRED, REFUSED (<cause>)` otherwise. It never reads NOT REQUIRED.
 
 THE OUTPUT is rule names, counts and places, never a term and never PR text: a finding is `file <path>:<line>  [rule]` (the matched span of the path is masked), `title  [rule]`,
 `branch  [rule]`, `body:<line>  [rule]`, `commit <12 hex>:<line>  [rule]` (the message), or `commit <12 hex> author  [rule]` / `commit <12 hex> committer  [rule]`. A path is printed
@@ -35,14 +51,21 @@ job). KNOWN LIMITS: (1) the rule-name check tests each overlay rule name against
 example a hyphenated spelling) is not caught and would be printed; overlay rule names must be neutral words. (2) The fork owner's login, which GitHub writes into the message of a
 later merge commit ("Merge pull request #N from <owner>/<branch>"), is not scanned; the branch name is.
 
+THE DIGEST OUTPUT (the shared workflow's `pr_text_sha256`). On a GREEN run, and only then, one line `pr_text_sha256=<64 lower-case hex>` is appended to the file the environment variable GITHUB_OUTPUT names
+(nothing else is ever written there): the digest of pr_text_sha256 over the title and body of the pull request exactly as the run read them and scanned them (the first read; the head was checked again after the lists were
+read). It is written after the pull request was read in full and scanned with no finding. A refusal, a red run, a title or body that cannot be hashed (cause `pr-text-unhashable`) and a file that cannot be written (cause
+`output-unwritable`) write NOTHING and fail the run, so the output reads as the empty string, which equals no digest. With GITHUB_OUTPUT not set (a local run) nothing is written. The digest is not printed.
+
 Inputs, all from the environment the workflow sets: GITHUB_REPOSITORY (this repository), GITHUB_EVENT_PATH (the event's JSON; see above), GITHUB_TOKEN (read only),
-OVERLAY_READ_TOKEN (the secret), LC_OVERLAY_REPO (the overlay repository, `owner/name`), GITHUB_API_URL. The guard is read from `tools/disclosure_guard.py` under the current
+OVERLAY_READ_TOKEN (the secret), LC_OVERLAY_REPO (the overlay repository, `owner/name`), GITHUB_API_URL, and, when set, GITHUB_OUTPUT (the file the digest line is appended to). The guard is read from `tools/disclosure_guard.py` under the current
 directory (the base checkout) or `--base-root`.
 """
 
 import argparse
 import base64
 import codecs
+import functools
+import hashlib
 import importlib.util
 import json
 import math
@@ -51,19 +74,62 @@ import pathlib
 import re
 import sys
 import tempfile
+import unicodedata
+import urllib.parse
 
 import gh_api
 
 OVERLAY_SECRET = "OVERLAY_READ_TOKEN"
 OVERLAY_REPO_ENV = "LC_OVERLAY_REPO"
 DEFAULT_OVERLAY_REPO = "740Dave/factlattice-deploy"
-# The overlay's files (the layout PUBLISHING.md gives the private folder): label -> (path in the overlay, required).
-OVERLAY_FILES = {
-    "vocabulary": ("private/publish-vocabulary.tsv", True),
-    "denylist": ("private/disclosure-denylist.tsv", True),
-    "terms": ("private/neutrality-terms.json", True),
-    "contexts": ("private/neutrality-term-contexts.json", False),
-}
+# The overlay's private folder (the layout PUBLISHING.md gives it). The sets loaded are every `*.tsv` file of it (a rules set: rows of pattern, control, why, name), the terms file
+# (required) and the contexts file (optional); anything else in the folder refuses the run. REQUIRED_SETS is the minimum a run must find, held here: a set leaves it only by a change
+# to this file, never by an overlay commit.
+OVERLAY_DIR = "private"
+TERMS_SET = "private/neutrality-terms.json"
+CONTEXTS_SET = "private/neutrality-term-contexts.json"
+RULES_SET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.tsv")
+BARE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+BRANCH_RE = re.compile(r"[A-Za-z0-9._/@+-]+")
+VOCABULARY_SET = "private/publish-vocabulary.tsv"
+DENYLIST_SET = "private/disclosure-denylist.tsv"
+REQUIRED_SETS = (VOCABULARY_SET, DENYLIST_SET, TERMS_SET)
+CODE_NAMES = (VOCABULARY_SET, DENYLIST_SET, TERMS_SET, CONTEXTS_SET)  # the only overlay file names this code prints: they are constants here, not strings taken from the overlay
+# Two more sets are required, held as the sha256 of the full overlay path (`private/<name>.tsv`) of each. The digests keep two public file names out of this file's plain text, so that the
+# repository's own vocabulary does not fire on it. They are NOT confidentiality: the sha256 of a short, known name is reversed in one guess. Nothing secret may ever be added here on the
+# strength of the hashing. A run that lacks one of these sets refuses and names it as `required set <first 12 hex of its digest>` (the maintainers' ruling of 2026-11-27).
+HELD_SET_DIGESTS = ("d8b0df679417f5f01b9461473cf1b22dc45861ab5a1ed241faf0eb0d64c96790", "c2f52b256cd4e5b113ec006eef5ba3a7077ed3e17a3f6b2f08f1f2357060594a")
+MAX_LISTING = 1000  # the contents API lists at most this many entries of a folder: a listing that long may be cut short
+
+# ALLOWED_TERMS: exact public words whose own findings are suppressed AFTER matching (the maintainers' ruling of 2026-11-27). The caller passes a JSON list of entries
+# {"word": <one exact spelling>, "families": [<rule families pinned for it>], "citation": <form below>} in the environment variable ALLOWED_TERMS. Absent, or "[]", suppresses nothing; anything
+# unparsable or of the wrong shape fails the run closed.
+ALLOWED_ENV = "ALLOWED_TERMS"
+MAX_ALLOWED_ENTRIES = 200
+ENTRY_KEYS = frozenset({"word", "families", "citation"})
+# The families a word may ever be pinned for: a rule's family is its name (an overlay row's `name` field; the generated rules' fixed names). The list is closed and default-deny: the client-name family, the
+# builtin rules (decided by their source, below) and every secret rule are not on it, so no entry can pin them. The family a finding belongs to that cannot be told is never suppressed.
+PINNABLE_FAMILIES = frozenset({"agent-name", "neutrality-agent-id", "neutrality-corpus-id", "corpus-id", "product-name"})
+NEVER_PINNED_FAMILIES = frozenset({"client-name"})  # named so that a refusal can say which family was refused; nothing else reads it
+# The CLOSED list of words that may carry the product-name pin, each as the sha256 of its exact spelling, mapped to the families that word may pin. It is held in this pinned code and is not a caller
+# input: an entry that pins product-name for a word whose digest is not here fails the run-time lint, however well formed its citation (the maintainers' ruling of 2026-11-27). The digests keep
+# public names out of this file's plain text, so that the repository's own vocabulary does not fire on it. They are NOT confidentiality: the sha256 of a short, known word is reversed in one
+# guess. Nothing secret may ever be added here on the strength of the hashing.
+PRODUCT_NAME_PINS = {"0c9006152ee15502e85208692a6bbd2fac4a455d089a412a306453dda12840ca": ('product-name',), "5f8a8ae9c910b881b11f94991552741c24a70694dbeb553dd2ad03e440c98156": ('product-name',), "c8beaca4bc3aef6c5d8a240a1667b325724827b4f72a8e03cef7e0dff7d25d0c": ('product-name',), "b062dd28699c23978df58604259dbcedf3956f798214b95080d8f01b5d1d81c8": ('product-name',), "1aaa8ab75197756d091748ebcde3a2025e087348bcc9aaa62694259c0be7725a": ('agent-name', 'neutrality-agent-id', 'product-name')}
+CITATION_REPO = r"https://github\.com/740Dave/[A-Za-z0-9_][A-Za-z0-9_.-]*"
+CITATION_FORMS = (
+    re.compile(CITATION_REPO),  # a repository root
+    re.compile(CITATION_REPO + r"/blob/[0-9a-f]{40}/[A-Za-z0-9_][A-Za-z0-9_./-]*"),  # a file at a full sha
+    re.compile(r"DEC-DSD-[0-9A-F]{6,}-D[0-9]+"),  # an answer id
+)
+MAX_PRINTED_PROBLEMS = 20
+# The most characters of a line, counted from the start of a finding's span, that the mask searches for a longer match of the same rule. A line that runs further is not searched and its finding is not suppressed.
+MAX_TOKEN_SCAN = 16384
+# Two bounds on the work the mask does, so that a hostile pull request cannot slow the run: past MAX_CANDIDATES_PER_LINE occurrences of allowed-word candidates of one row on one line, that row's finding on that
+# line stays red and nothing more is compiled for it; and once a run holds MAX_COMPILED_CHECKS compiled check patterns, every candidate that needs a new one stays red and the run prints one counts-only line.
+MAX_CANDIDATES_PER_LINE = 64
+MAX_COMPILED_CHECKS = 4096
+MAX_UNEXPECTED_NAMED = 10
 MAX_BLOB_BYTES = 25 * 1024 * 1024
 MAX_LISTED = 200
 # the mode lines: release_prep's LINE_REQUIRED and its required REFUSED form (a test compares them with that tool's text)
@@ -73,6 +139,7 @@ LINE_REQUIRED = "neutrality terms: REQUIRED, sha256 {sha}, generated_at {at}"
 REDACT_NAME = re.compile(r"rule \[.*\] does not match its own control")
 LINE_REFUSED = "neutrality terms: REQUIRED, REFUSED ({cause})"
 LINE_AGE = ", max age {hours} h"  # appended to the REQUIRED line: the age limit this run applied
+LINE_OVERLAY = ", overlay commit {commit}, sets: {sets}"  # appended after it: the overlay commit the run read and every set loaded, by name
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 SAFE_PATH = re.compile(r"[^A-Za-z0-9._/*-]")
@@ -159,40 +226,129 @@ def read_inputs(env):
     return repo, number, head_sha, overlay_repo, token, secret
 
 
-def fetch_overlay(api, dest):
-    """Write the overlay's files into `dest` (a private temp folder) and return {label: Path or None}. Refuses on any file but the optional contexts table being absent, or
-    on any read error (status other than 200; an exception from the client is reported by class only)."""
-    out = {}
-    for label, (rel, required) in OVERLAY_FILES.items():
-        try:
-            status, text = api.get(f"/contents/{rel}", accept="application/vnd.github.raw+json", raw=True)
-        except (SystemExit, Exception) as exc:  # noqa: BLE001 -- the client raises SystemExit on a network failure; either way the overlay is unreadable
-            raise Refusal("overlay-unreadable", f"the overlay's {label} file could not be read ({type(exc).__name__})") from None
-        if status == 404 and not required:
-            out[label] = None
-            continue
-        if status == 404:
-            raise Refusal("missing", f"the overlay has no {label} file")
-        if status != 200:
-            raise Refusal("overlay-unreadable", f"the overlay's {label} file could not be read (HTTP {status})")
-        target = pathlib.Path(dest) / f"{label}.dat"
-        target.write_bytes(text.encode("utf-8") if isinstance(text, str) else b"")
-        out[label] = target
+ENTRY_TYPES = ("file", "dir", "symlink", "submodule")
+
+
+def printed_name(rel, digests):
+    """-> how a set of the overlay is printed anywhere in the output. The four files whose names are constants of this code (CODE_NAMES) keep their paths. Every other set is
+    `set <first 12 hex of the sha256 of its overlay path>`, or `required set <...>` when its digest is one of `digests`. No string taken from the overlay's listing is printed."""
+    if rel in CODE_NAMES:
+        return rel
+    digest = hashlib.sha256(rel.encode("utf-8", "backslashreplace")).hexdigest()
+    return ("required set " if digest in digests else "set ") + digest[:12]
+
+
+def entry_id(name, kind):
+    """-> `unexpected entry <first 12 hex of the sha256 of its name> (<type>)` for an entry of the private folder that is not a selected file. The type is printed only when it is one
+    of ENTRY_TYPES (else `other`): the listing's own words are never printed."""
+    digest = hashlib.sha256(str(name).encode("utf-8", "backslashreplace")).hexdigest()
+    return f"unexpected entry {digest[:12]} ({kind if kind in ENTRY_TYPES else 'other'})"
+
+
+def overlay_get(api, path, what, **kw):
+    """-> (status, answer) of one read of the overlay. A stop or an exception of the client is reported by class only: `what` names the thing read, never its content."""
+    try:
+        return api.get(path, **kw)
+    except (SystemExit, Exception) as exc:  # noqa: BLE001 -- the client raises SystemExit on a network failure; either way the overlay is unreadable
+        raise Refusal("overlay-unreadable", f"{what} could not be read ({type(exc).__name__})") from None
+
+
+def overlay_head(api):
+    """-> the full id of the head commit of the overlay's default branch. Read once, when the run starts: every later read of the overlay is at this commit."""
+    status, repo = overlay_get(api, "", "the overlay repository")
+    branch = repo.get("default_branch") if status == 200 and isinstance(repo, dict) else None
+    if not isinstance(branch, str) or not BRANCH_RE.fullmatch(branch):
+        raise Refusal("overlay-unreadable", f"the overlay's default branch could not be read (HTTP {status})")
+    status, commit = overlay_get(api, f"/commits/{urllib.parse.quote(branch, safe='/')}", "the overlay's default branch head")
+    sha = commit.get("sha") if status == 200 and isinstance(commit, dict) else None
+    if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+        raise Refusal("overlay-unreadable", f"the overlay's default branch head is not a full commit id (HTTP {status})")
+    return sha
+
+
+def select_sets(api, ref):
+    """-> the names (paths in the overlay) of the files to load, sorted: every `private/*.tsv`, the terms file and the contexts file, as the folder lists them at `ref`. Refuses on an
+    entry of the folder that is none of these (named by a digest of its name, never by the name or its content) and on a listing that cannot be read in full."""
+    status, listing = overlay_get(api, f"/contents/{OVERLAY_DIR}?ref={ref}", "the overlay's private folder")
+    if status == 404:
+        raise Refusal("missing", f"the overlay has no {OVERLAY_DIR} folder")
+    if status != 200 or not isinstance(listing, list) or not all(isinstance(e, dict) for e in listing):
+        raise Refusal("overlay-unreadable", f"the overlay's private folder could not be listed (HTTP {status})")
+    if len(listing) >= MAX_LISTING:
+        raise Refusal("overlay-unreadable", "the overlay's private folder lists as many entries as the API returns at most, so it may be cut short")
+    chosen, other = [], []
+    for e in listing:
+        name = e.get("name")
+        rel = f"{OVERLAY_DIR}/{name}"
+        is_file = e.get("type") == "file" and isinstance(name, str)
+        if is_file and (RULES_SET_NAME.fullmatch(name) or rel in (TERMS_SET, CONTEXTS_SET)):
+            chosen.append(rel)
+        else:
+            other.append(entry_id(name, e.get("type")))
+    if other:
+        other = sorted(set(other))
+        named = ", ".join(other[:MAX_UNEXPECTED_NAMED]) + (f" and {len(other) - MAX_UNEXPECTED_NAMED} more" if len(other) > MAX_UNEXPECTED_NAMED else "")
+        raise Refusal("unexpected-file", f"the overlay's private folder holds {len(other)} entr(ies) that are not a rules set: {named}; the contents are not read or printed")
+    return sorted(chosen)
+
+
+def read_set(api, rel, ref, target, shown):
+    """Write the file `rel` of the overlay at `ref` to `target`. Refuses on any status but 200, naming the set as `shown` (a digest identifier)."""
+    status, text = overlay_get(api, f"/contents/{rel}?ref={ref}", f"the overlay's {shown}", accept="application/vnd.github.raw+json", raw=True)
+    if status != 200:
+        raise Refusal("overlay-unreadable", f"the overlay's {shown} could not be read (HTTP {status})")
+    target.write_bytes(text.encode("utf-8") if isinstance(text, str) else b"")
+
+
+def absent_held_sets(chosen, digests):
+    """-> the digests of HELD_SET_DIGESTS (or of `digests`) that no file of `chosen` hashes to."""
+    present = {hashlib.sha256(rel.encode("utf-8")).hexdigest() for rel in chosen}
+    return [d for d in digests if d not in present]
+
+
+def fetch_overlay(api, dest, held_digests=HELD_SET_DIGESTS):
+    """Write the overlay's sets into `dest` (a private temp folder) and return {commit, rules: {path: Path}, terms: Path, contexts: Path or None}. The head of the overlay's
+    default branch is read once and every read is at that commit. Refuses on a required set (REQUIRED_SETS and `held_digests`) being absent, on an entry of the private folder
+    that is not a selected file, and on any read error."""
+    ref = overlay_head(api)
+    chosen = select_sets(api, ref)
+    for rel in REQUIRED_SETS:
+        if rel not in chosen:
+            raise Refusal("missing", f"the overlay has no {rel}")
+    absent = absent_held_sets(chosen, held_digests)
+    if absent:
+        raise Refusal("missing", "the overlay has no " + ", ".join(f"required set {d[:12]}" for d in absent))
+    out = {"commit": ref, "rules": {}, "terms": None, "contexts": None, "shown": {rel: printed_name(rel, held_digests) for rel in chosen}}
+    for rel in chosen:
+        key = {TERMS_SET: "terms", CONTEXTS_SET: "contexts"}.get(rel)
+        target = pathlib.Path(dest) / (f"{key}.dat" if key else rel.rsplit("/", 1)[1])
+        read_set(api, rel, ref, target, out["shown"][rel])
+        if key:
+            out[key] = target
+        else:
+            out["rules"][rel] = target
     return out
+
+
+def set_label(rel, shown):
+    """-> (the guard's label for the set's refusals, the label of its scope entry). The two sets every overlay holds keep the labels they had before the overlay held more (words of this
+    code); every other set is labelled by its identifier `shown`."""
+    return {VOCABULARY_SET: ("vocabulary file", "vocabulary"), DENYLIST_SET: ("denylist file", "denylist")}.get(rel, (shown, shown))
 
 
 def load_rules(guard, files, base_root):
     """-> (rules, scan_rules, nload, scope fragments). `rules` is every rule (builtin first), for the controls; refuses on anything the publication gate refuses."""
     refusals = []
-    states = [
-        guard._private_file_state("vocabulary file", "FACTLATTICE_PUBLISH_VOCAB", files["vocabulary"]),
-        guard._private_file_state("denylist file", "FACTLATTICE_DISCLOSURE_RULES", files["denylist"]),
-    ]
-    for st in states:
-        refusals += [
-            REDACT_NAME.sub("rule [name withheld] does not match its own control", x) for x in st["refusals"]
-        ]  # a refused row's name is the author's free text: never printed
-    v, d = states
+    first = [VOCABULARY_SET, DENYLIST_SET]  # the vocabulary and the denylist lead, as they always did; every other set follows, sorted
+    order = first + sorted(r for r in files["rules"] if r not in first)
+    states = []
+    for rel in order:
+        label, scope_label = set_label(rel, files["shown"][rel])
+        st = guard._private_file_state(label, "the overlay", files["rules"][rel])
+        st["scope_label"] = scope_label
+        states.append(st)
+        refusals += [REDACT_NAME.sub("rule [name withheld] does not match its own control", x) for x in st["refusals"]]  # a refused row's name is the author's free text
+    v, d = states[:2]
     if v["sha256"] is not None and v["sha256"] == d["sha256"]:
         refusals.append("the vocabulary file and the denylist file have identical content (same sha256)")
     if refusals:
@@ -205,8 +361,9 @@ def load_rules(guard, files, base_root):
         raise Refusal(
             cause, f"the neutrality terms are unusable ({nload.problem})"
         )  # the guard's problem text names a cause and a field, never a term
-    base = list(guard.BUILTIN_RULES) + v["_rules"] + d["_rules"]
-    unsafe = unsafe_rule_names(v["_rules"] + d["_rules"], base + nload.rules)
+    overlay_rules = [r for st in states for r in st["_rules"]]
+    base = list(guard.BUILTIN_RULES) + overlay_rules
+    unsafe = unsafe_rule_names(overlay_rules, base + nload.rules)
     if unsafe:
         raise Refusal(
             "rule-name-unsafe",
@@ -218,11 +375,260 @@ def load_rules(guard, files, base_root):
 
 
 def unsafe_rule_names(overlay_rules, all_rules):
-    """-> the number of distinct names of OVERLAY rules (vocabulary and denylist rows) that some loaded rule matches. A rule name is printed in every finding, and an overlay author
+    """-> the number of distinct names of OVERLAY rules (the rows of every set) that some loaded rule matches. A rule name is printed in every finding, and an overlay author
     writes it freely: a name that holds a term would put the term in a public log. Counted, never listed. The built-in and generated rules' names are fixed text of the base code
     and are not checked (checking them would refuse every run when a generated id equals a word of one of them)."""
     names = {r.name for r in overlay_rules}
     return sum(1 for n in names if any(r.rx.search(n) for r in all_rules))
+
+
+def read_json_object(pairs):
+    """-> the dict of a JSON object's pairs. Refuses (ValueError) a repeated key: which of two values a reader keeps is not a choice to leave to the parser."""
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("a repeated key")
+        out[k] = v
+    return out
+
+
+def entry_shape_problem(entry):
+    """-> what is wrong with the SHAPE of one allowed-list entry, or None. Never quotes the entry."""
+    if not isinstance(entry, dict) or set(entry) != ENTRY_KEYS:
+        return "is not an object with exactly the keys word, families and citation"
+    word, fams, cite = entry["word"], entry["families"], entry["citation"]
+    if not isinstance(word, str) or not word or not all(is_word_char(c) for c in word):
+        return "has a word that is not made of letters, digits, hyphens and underscores"
+    if not isinstance(fams, list) or not fams or not all(isinstance(f, str) and f for f in fams) or len(set(fams)) != len(fams):
+        return "has no pinned families, a family that is not text, or a family twice"
+    if not isinstance(cite, str) or not cite:
+        return "has no citation"
+    return None
+
+
+def parse_allowed_terms(env):
+    """-> the entries of ALLOWED_TERMS as a list of {word, families, citation}. The variable absent, or the list empty, gives []. Refuses (cause `allowed-terms`) a value that is not JSON,
+    not a list, longer than MAX_ALLOWED_ENTRIES, or holding an entry of the wrong shape (named by its index in the list, counting from 0; the entry is never quoted)."""
+    raw = env.get(ALLOWED_ENV)
+    if raw is None:
+        return []
+    try:
+        doc = json.loads(raw, object_pairs_hook=read_json_object)
+    except (ValueError, RecursionError):
+        raise Refusal("allowed-terms", f"{ALLOWED_ENV} is not valid JSON (the value is not printed)") from None
+    if not isinstance(doc, list) or len(doc) > MAX_ALLOWED_ENTRIES:
+        raise Refusal("allowed-terms", f"{ALLOWED_ENV} is not a list of at most {MAX_ALLOWED_ENTRIES} entries")
+    for i, entry in enumerate(doc):
+        problem = entry_shape_problem(entry)
+        if problem:
+            raise Refusal("allowed-terms", f"{ALLOWED_ENV} entry {i} (counting from 0) {problem}")
+    return doc
+
+
+def is_word_char(ch):
+    """The word rule's characters: letters, digits, hyphens and underscores (a combining mark counts, so a mark can never make a word whole). A dot, a slash, a space and the rest are boundaries."""
+    return ch.isalnum() or ch in "-_" or unicodedata.category(ch).startswith("M")
+
+
+def is_whole_word(text, start, end):
+    """True when the span text[start:end] is not touched on either side by a character of a word."""
+    return not (start > 0 and is_word_char(text[start - 1])) and not (end < len(text) and is_word_char(text[end]))
+
+
+try:
+    from re import _parser as sre_parse  # Python 3.11 and later
+except ImportError:  # pragma: no cover -- an older interpreter
+    import sre_parse
+LOOKAROUND_OPS = frozenset({sre_parse.ASSERT, sre_parse.ASSERT_NOT})
+POSITIVE_LOOKAROUND_OPS = frozenset({sre_parse.ASSERT})
+
+
+def walk_has_lookaround(node, ops=LOOKAROUND_OPS):
+    """True when a parsed pattern (or any list, tuple or sub-pattern inside it, at any depth, a negative lookaround's inside included) holds a node of `ops`: by default a lookahead or lookbehind, positive
+    (ASSERT) or negative (ASSERT_NOT)."""
+    if isinstance(node, sre_parse.SubPattern):
+        return any(op in ops or walk_has_lookaround(av, ops) for op, av in node)
+    if isinstance(node, (list, tuple)):
+        return any(walk_has_lookaround(x, ops) for x in node)
+    return False
+
+
+@functools.lru_cache(maxsize=4096)
+def pattern_has_lookaround(pattern, flags, positive_only=False):
+    """True when the regex text `pattern` holds a lookahead or lookbehind (a POSITIVE one only, with `positive_only`), found by walking the parsed pattern (never by searching the text, so an escaped `(?=` or one
+    in a character class is not one). A pattern that cannot be parsed counts as holding one."""
+    try:
+        return walk_has_lookaround(sre_parse.parse(pattern, flags), POSITIVE_LOOKAROUND_OPS if positive_only else LOOKAROUND_OPS)
+    except LONGER_ERRORS:
+        return True
+
+
+def context_unsafe_ids(contexts):
+    """-> the lower-case ids of the overlay's contexts table (`{id: [regex fragment, ...]}`) that have a fragment holding a POSITIVE lookahead or lookbehind at any depth (a positive one nested inside a negative
+    one counts), or one that cannot be parsed (the maintainers' ruling of 2026-11-27). A context is an exclusion: a negative lookaround only removes matches. A positive one makes context part of the term, so the
+    findings of that id's generated rules are never suppressed."""
+    return frozenset(k for k, frags in (contexts or {}).items() if any(pattern_has_lookaround(f, 0, True) for f in frags))
+
+
+def authored_lookaround(rule, context_unsafe=frozenset()):
+    """True when `rule`'s findings are never suppressed because of a lookaround (the maintainers' ruling of 2026-11-27). An overlay row's pattern is its author's as written: any lookaround in it counts. A generated
+    rule's pattern is the guard's own boundary lookarounds around an id (which no author wrote, and which are not examined) plus the fragments the overlay's contexts table puts before the id: it counts only when
+    its id is in `context_unsafe` (a positive lookaround in a fragment), and a generated rule with no id to look up counts."""
+    if rule.generated:
+        return not isinstance(rule.ident, str) or rule.ident.lower() in context_unsafe
+    return pattern_has_lookaround(rule.rx.pattern, rule.rx.flags)
+
+
+LEADING_FLAGS = re.compile(r"\(\?[aiLmsux]+\)")
+LONGER_ERRORS = (re.error, RecursionError, ValueError, OverflowError)
+
+
+def compile_longer(rx, tail):
+    """-> `rx`'s own pattern followed by a lookahead that holds only when at most `tail - 1` characters of the line remain, compiled with `rx`'s flags. Tried at a start p with `.match(line, p)` on
+    the FULL line, it asks "does a match of this rule that starts at p end past the point where `tail` characters remain?", and the engine backtracks through every alternative to answer it, with every
+    lookahead and lookbehind of the rule seeing the whole line. A leading global flag such as `(?i)` cannot sit inside a group, so it is lifted: the compiled flags already hold it. Raises re.error when the
+    pattern cannot be wrapped (the caller treats that as a longer match)."""
+    pat = rx.pattern
+    while (m := LEADING_FLAGS.match(pat)) is not None:
+        pat = pat[m.end() :]
+    return re.compile(f"(?:{pat})(?=(?s:.{{0,{tail - 1}}})\\Z)", rx.flags)
+
+
+class CheckCache:
+    """The compiled check patterns of one run, by (rule pattern, tail). It holds at most MAX_COMPILED_CHECKS: asked for a new one past that, it records `reached` and gives None, and the candidate stays red.
+    A pattern that cannot be wrapped is stored as False (so it is not compiled again) and also keeps its finding red."""
+
+    def __init__(self):
+        self.compiled = {}
+        self.reached = False
+
+    def get(self, rx, tail):
+        key = (rx, tail)
+        if key not in self.compiled:
+            if len(self.compiled) >= MAX_COMPILED_CHECKS:
+                self.reached = True
+                return None
+            try:
+                self.compiled[key] = compile_longer(rx, tail)
+            except LONGER_ERRORS:
+                self.compiled[key] = False
+        return self.compiled[key]
+
+
+def longer_match_exists(rx, text, start, end, cache=None):
+    """True when a match of `rx` that starts anywhere within text[start:end] ends past `end` (the maintainers' ruling of 2026-11-27). A regex returns the first match it finds, not the longest, so a row
+    written as an alternation, with a lazy quantifier or with a lookahead on its longer form can report the bare word where a longer private term follows it. The question is asked exactly, on the full
+    line (see compile_longer), from each start inside the span to the end of the line. A line that runs more than MAX_TOKEN_SCAN characters past `start` is not searched and counts as a longer match
+    (the finding is not suppressed); so does any error in building or running the check, and a check the run's CheckCache is too full to compile."""
+    if len(text) - start > MAX_TOKEN_SCAN:
+        return True
+    if end >= len(text):
+        return False
+    longer = (cache if cache is not None else CheckCache()).get(rx, len(text) - end)
+    if not longer:
+        return True
+    try:
+        return any(longer.match(text, p) for p in range(start, end))
+    except LONGER_ERRORS:
+        return True
+
+
+def iter_matches(rx, text):
+    """Every match of `rx` in `text`, one for each place a match can start (the overlapping ones too), so that no match is left unexamined behind a suppressed one."""
+    pos = 0
+    while pos <= len(text):
+        m = rx.search(text, pos)
+        if m is None:
+            return
+        yield m
+        pos = m.start() + 1
+
+
+class AllowedMask:
+    """The after-match mask (the maintainers' ruling of 2026-11-27). Every rule runs on the unchanged text; a finding of a rule on a line is suppressed only when EVERY match of that rule
+    on the line is a span that is EXACTLY one allowed word, in its listed spelling (case-sensitive); whole under the word rule; of a family pinned for that word. A builtin rule is told by its
+    `source` and is never suppressed; neither is a rule whose family is not on PINNABLE_FAMILIES, nor a finding of an overlay row whose authored pattern holds a lookaround, nor one of a generated rule whose id has a context fragment holding a positive lookaround (see authored_lookaround and context_unsafe_ids), nor a finding with a longer match of the same rule on the line (see longer_match_exists). A rule whose family cannot be
+    told is never suppressed. A span that equals the rule's own self-test string is suppressed like any other (a generated rule's control IS its id). The run's planted control is outside the mask: it runs
+    in `planted_control_failures`, which takes no mask.
+    `counts` is how many findings were suppressed, by family: counts only, never a word."""
+
+    def __init__(self, entries=(), context_unsafe=frozenset()):
+        self.context_unsafe = context_unsafe
+        self.pins = {e["word"]: frozenset(e["families"]) for e in entries}
+        self.counts = {}
+        self.checks = CheckCache()
+        self.lines_over = 0
+
+    def span_allowed(self, rule, line, m):
+        start, end = m.span()
+        word = line[start:end]
+        fams = self.pins.get(word)
+        return fams is not None and rule.name in fams and is_whole_word(line, start, end) and not longer_match_exists(rule.rx, line, start, end, self.checks)
+
+    def suppresses(self, rule, line):
+        if not self.pins or rule.source == "builtin" or rule.name not in PINNABLE_FAMILIES or authored_lookaround(rule, self.context_unsafe):
+            return False
+        found, seen = False, 0
+        for m in iter_matches(rule.rx, line):
+            seen += 1
+            if seen > MAX_CANDIDATES_PER_LINE:
+                self.lines_over += 1
+                return False
+            if not self.span_allowed(rule, line, m):
+                return False
+            found = True
+        if found:
+            self.counts[rule.name] = self.counts.get(rule.name, 0) + 1
+        return found
+
+
+def citation_ok(cite):
+    """True for the three forms of a citation (DEC-PRODUCT-NAME-EXEMPTION): a repository root, a file at a full sha, or an answer id. The check is offline: nothing is fetched."""
+    if not any(form.fullmatch(cite) for form in CITATION_FORMS):
+        return False
+    return not any(seg in ("", ".", "..") for seg in cite.split("/")[3:])
+
+
+def pin_problems(entry, shown):
+    """-> what is wrong with the PINS of one entry, as phrases that name a family (only a recognised one, else `an unrecognised family`) and never the word."""
+    fams, out = entry["families"], []
+    out += [f"pins {f if f in shown else 'an unrecognised family'}, which can never be pinned" for f in fams if f not in PINNABLE_FAMILIES]
+    listed = PRODUCT_NAME_PINS.get(hashlib.sha256(entry["word"].encode("utf-8")).hexdigest())
+    if "product-name" in fams and (listed is None or "product-name" not in listed):
+        out.append("pins product-name, and its word is not on the closed list")
+    if listed is not None and not set(fams) <= set(listed):
+        out.append("pins a family the closed list does not allow for its word")
+    return out
+
+
+def hit_problems(guard, rules, entry, context_unsafe=frozenset()):
+    """-> what is wrong with the FINDINGS of one entry's word run through every loaded rule, the builtins and the generated rules included: a builtin fires, a family that is not pinned fires, or a row
+    whose authored pattern holds a lookaround fires (its findings are never suppressed, so the word would be red on every run). Names a family, never the word."""
+    out = []
+    for r in guard._matches(rules, entry["word"]):
+        if r.source == "builtin":
+            out.append(f"a builtin rule ({r.name}) fires on it")
+        elif r.name not in entry["families"]:
+            out.append(f"a finding of family {r.name} is not pinned for it")
+        elif authored_lookaround(r, context_unsafe):
+            if r.generated:
+                out.append(f"a finding of a generated rule of family {r.name} whose context holds a positive lookaround is never suppressed")
+            else:
+                out.append(f"a finding of a row of family {r.name} that holds a lookaround is never suppressed")
+    return sorted(set(out))
+
+
+def lint_allowed_terms(guard, rules, entries, context_unsafe=frozenset()):
+    """The run-time allowed-list lint (the maintainers' ruling of 2026-11-27). Each entry is checked for the form of its citation, for its pins, and by running its word through every loaded rule: its
+    findings may fall only in the families pinned for it. Refuses (cause `allowed-terms-lint`), naming the failing entries by INDEX and the rule family, never the word."""
+    shown = PINNABLE_FAMILIES | NEVER_PINNED_FAMILIES | {r.name for r in guard.BUILTIN_RULES}
+    problems = []
+    for i, e in enumerate(entries):
+        found = pin_problems(e, shown) + hit_problems(guard, rules, e, context_unsafe) + ([] if citation_ok(e["citation"]) else ["has a citation that is not well formed"])
+        problems += [f"entry {i}: {x}" for x in found]
+    if problems:
+        tail = f" and {len(problems) - MAX_PRINTED_PROBLEMS} more" if len(problems) > MAX_PRINTED_PROBLEMS else ""
+        raise Refusal("allowed-terms-lint", f"the allowed list fails the run-time lint ({len(problems)} problem(s); entries count from 0): " + "; ".join(problems[:MAX_PRINTED_PROBLEMS]) + tail)
 
 
 def decode_text(data):
@@ -325,9 +731,14 @@ def mask(guard, text, rules):
     return SAFE_PATH.sub("?", guard._mask(text, rules))
 
 
-def scan_text(guard, rules, text):
-    """-> [(line number (0 for a name), rule name)] over `text` line by line, with the guard's own predicate."""
-    return [(n, r.name) for n, line in enumerate(text.splitlines(), 1) for r in guard._matches(rules, line)]
+def findings_of(guard, rules, line, allow):
+    """-> the rules whose findings on `line` stand: every rule that matches, with the guard's own predicate, minus those the mask `allow` (an AllowedMask, or None) suppresses."""
+    return [r for r in guard._matches(rules, line) if not (allow is not None and allow.suppresses(r, line))]
+
+
+def scan_text(guard, rules, text, allow=None):
+    """-> [(line number (0 for a name), rule name)] over `text` line by line, with the guard's own predicate and, after it, the mask."""
+    return [(n, r.name) for n, line in enumerate(text.splitlines(), 1) for r in findings_of(guard, rules, line, allow)]
 
 
 def read_blob(api_head, blob_sha):
@@ -344,48 +755,48 @@ def read_blob(api_head, blob_sha):
     return decode_text(data)
 
 
-def scan_pr(guard, base, nload, api_head, pr):
+def scan_pr(guard, base, nload, api_head, pr, allow=None):
     """-> (findings [(kind, ident, line, rule)], files scanned). `base` is the rules without the generated ones; exempt files (the guard's own) are scanned with the non-builtin rules.
     Scanned: the title, body and head branch name, each commit's message, author and committer, each changed file's path and text."""
     rules = base + nload.rules
     non_builtin = [r for r in rules if r.source != "builtin"]
     out = []
-    for _n, rule in scan_text(guard, rules, pr["title"]):
+    for _n, rule in scan_text(guard, rules, pr["title"], allow):
         out.append(("title", "", 0, rule))
-    for _n, rule in scan_text(guard, rules, pr["branch"]):
+    for _n, rule in scan_text(guard, rules, pr["branch"], allow):
         out.append(("branch", "", 0, rule))
-    for n, rule in scan_text(guard, rules, pr["body"]):
+    for n, rule in scan_text(guard, rules, pr["body"], allow):
         out.append(("body", "", n, rule))
     for sha, message, author, committer in pr["commits"]:
         ident = sha[:12] if SHA_RE.fullmatch(sha) else "unknown"
-        out += [("commit", ident, n, rule) for n, rule in scan_text(guard, rules, message)]
-        out += [("commit", f"{ident} author", 0, rule) for _n, rule in scan_text(guard, rules, author)]
-        out += [("commit", f"{ident} committer", 0, rule) for _n, rule in scan_text(guard, rules, committer)]
+        out += [("commit", ident, n, rule) for n, rule in scan_text(guard, rules, message, allow)]
+        out += [("commit", f"{ident} author", 0, rule) for _n, rule in scan_text(guard, rules, author, allow)]
+        out += [("commit", f"{ident} committer", 0, rule) for _n, rule in scan_text(guard, rules, committer, allow)]
     scanned = 0
     for path, status, blob_sha in pr["files"]:
         if status == "removed":
             continue
         shown = mask(guard, path, rules)
         use = non_builtin if guard._is_exempt(path) else rules
-        out += [("file", shown, 0, r.name) for r in guard._matches(use, path)]
+        out += [("file", shown, 0, r.name) for r in findings_of(guard, use, path, allow)]
         scanned += 1
         text = read_blob(api_head, blob_sha)
         if text is None:
             out.append(("file", shown, 0, "unscannable-file"))
             continue
-        out += [("file", shown, n, rule) for n, rule in scan_text(guard, use, text)]
+        out += [("file", shown, n, rule) for n, rule in scan_text(guard, use, text, allow)]
     return out, scanned
 
 
 def rules_scope(states, nload, rule_count):
     """-> the part of a scope line that names the rules in force (counts and digests, never a term). Shared by every workflow that applies the overlay's rules."""
 
-    def priv(label, st):
-        return f"{label}: rules={st['rules']} rows={st['rows']} sha256={st['sha256']}"
+    def priv(st):
+        return f"{st['scope_label']}: rules={st['rules']} rows={st['rows']} sha256={st['sha256']}"
 
     t = nload.terms
     return (
-        f"{priv('vocabulary', states[0])}; {priv('denylist', states[1])}; "
+        f"{'; '.join(priv(st) for st in states)}; "
         f"neutrality-terms: agent-ids={len(t.agent_ids)} corpus-ids={len(t.corpus_ids)} sha256={t.sha256} generated_at={t.generated_at}; rules-total={rule_count}"
     )
 
@@ -426,6 +837,39 @@ def check_age(hours):
     return int(hours * 3600)
 
 
+def pr_text_sha256(title, body):
+    """-> the lower-case hex sha256 over the UTF-8 bytes of the PR title exactly as the API returns it, one LF (0x0A), then the PR body exactly as the API returns it. A null body counts
+    as the empty string. There is no trimming, no newline normalisation and no Unicode normalisation. The one definition of the digest: a consumer imports or mirrors it, so that its
+    own re-read of the title and body can equal the digest of this run. Refuses (TypeError) a title that is not text and a body that is neither text nor null; a lone surrogate in either raises UnicodeEncodeError (the text has no UTF-8 bytes)."""
+    if not isinstance(title, str) or not (body is None or isinstance(body, str)):
+        raise TypeError("the title must be text and the body text or null")
+    return hashlib.sha256(title.encode("utf-8") + b"\n" + (body or "").encode("utf-8")).hexdigest()
+
+
+DIGEST_KEY = "pr_text_sha256"
+DIGEST_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def write_digest_output(env, pr):
+    """Append `pr_text_sha256=<hex>` (one line, nothing else) to the file the workflow's output variable names, computed by pr_text_sha256 over exactly the title and body the scan used (`pr`, the
+    first read). Nothing is written when the variable is unset or empty. A title or body that cannot be hashed, a digest that is not 64 hex, or a file that cannot be written refuses (the
+    line is then not appended: it is built whole first and written in one call). Called only on a green run, after the pull request was read in full and scanned."""
+    target = env.get("GITHUB_OUTPUT")
+    if not target:
+        return
+    try:
+        digest = pr_text_sha256(pr["title"], pr["body"])
+    except (TypeError, UnicodeEncodeError):
+        raise Refusal("pr-text-unhashable", "the pull request's title or body cannot be hashed (not text, or no UTF-8 bytes)") from None
+    if not DIGEST_HEX.fullmatch(digest):
+        raise Refusal("pr-text-unhashable", "the digest is not 64 lower-case hex digits")
+    try:
+        with open(target, "a", encoding="utf-8") as out:
+            out.write(f"{DIGEST_KEY}={digest}\n")
+    except OSError:
+        raise Refusal("output-unwritable", "the workflow's output file cannot be written") from None
+
+
 def shown_hours(seconds):
     hours = seconds / 3600
     return str(int(hours)) if hours == int(hours) else f"{hours:g}"
@@ -443,6 +887,7 @@ class Mode:
     """Whether the mode line has been printed yet: a refusal prints it (as REFUSED) only if the run had not already printed the REQUIRED form."""
 
     printed = False
+    context_unsafe = frozenset()  # the ids whose contexts hold a positive lookaround, set when the overlay's rules are loaded
 
 
 def refuse(r, mode, who="leak-check", subject="pull request"):
@@ -455,23 +900,33 @@ def refuse(r, mode, who="leak-check", subject="pull request"):
     return 1
 
 
-def load_overlay_rules(guard, overlay_repo, secret, base_url, base_root, age_seconds, mode):
+def planted_control_failures(guard, rules):
+    """-> the guard's control failures: every rule fires on its own control, the legitimate lines stay clean, and tree mode finds a planted control. The run's planted control is never suppressed:
+    this takes no mask, and ALLOWED_TERMS has no part in it."""
+    return guard._control_failures(rules, echo=None, reveal=False)
+
+
+def load_overlay_rules(guard, overlay_repo, secret, base_url, base_root, age_seconds, mode, held_digests=HELD_SET_DIGESTS):
     """Read the overlay with the one read-only token, load every rule, run the guard's controls and print the mode line (then `mode.printed` is set). -> (base rules, loaded
-    neutrality terms, the vocabulary's and denylist's states). Used by every workflow that applies the overlay's rules; refuses on anything the publication gate refuses."""
+    neutrality terms, the states of the sets: the vocabulary's, the denylist's, then the others). Used by every workflow that applies the overlay's rules; refuses on anything the publication gate refuses."""
     if age_seconds is not None:
         guard.NEUTRALITY_MAX_AGE_SECONDS = (
             age_seconds  # this run's own copy of the guard: the guard's 6 h default is unchanged for local use
         )
     with tempfile.TemporaryDirectory(prefix="lc-overlay-") as tmp:
         os.chmod(tmp, 0o700)
-        files = fetch_overlay(gh_api.Api(overlay_repo, token=secret, base=base_url), tmp)
+        files = fetch_overlay(gh_api.Api(overlay_repo, token=secret, base=base_url), tmp, held_digests)
         base, nload, states = load_rules(guard, files, base_root)
-        failures = guard._control_failures(base + nload.rules, echo=None, reveal=False)
+        if files["contexts"]:
+            contexts, _problem, _sha = guard.load_neutrality_contexts(files["contexts"])  # already loaded once by load_rules, which refused an unusable table
+            mode.context_unsafe = context_unsafe_ids(contexts)
+        failures = planted_control_failures(guard, base + nload.rules)
         if failures:
             raise Refusal("controls-failed", "; ".join(f"control: {x}" for x in failures))
         print(
             LINE_REQUIRED.format(sha=nload.terms.sha256, at=nload.terms.generated_at)
             + LINE_AGE.format(hours=shown_hours(guard.NEUTRALITY_MAX_AGE_SECONDS))
+            + LINE_OVERLAY.format(commit=files["commit"], sets=", ".join(files["shown"][r] for r in sorted(files["rules"]) + [TERMS_SET] + ([CONTEXTS_SET] if files["contexts"] else [])))
         )
         mode.printed = True
         print(guard.exempt_note(nload))
@@ -486,24 +941,38 @@ def run(env, base_root, max_terms_age_hours=None):
         clear_guard_env()
         age_seconds = check_age(max_terms_age_hours)
         repo, number, event_head, overlay_repo, token, secret = read_inputs(env)
+        entries = parse_allowed_terms(env)
         guard = load_guard(base_root)
         base_url = env.get("GITHUB_API_URL") or gh_api.API
         base, nload, states = load_overlay_rules(guard, overlay_repo, secret, base_url, base_root, age_seconds, mode)
         rules = base + nload.rules
+        lint_allowed_terms(guard, rules, entries, mode.context_unsafe)
+        allow = AllowedMask(entries, mode.context_unsafe)
         api = gh_api.Api(repo, token=token, base=base_url)
         pr = collect_pr(api, number, event_head)
         head_api = api if pr["head_repo"] == repo else gh_api.Api(pr["head_repo"], token=token, base=base_url)
-        findings, scanned = scan_pr(guard, base, nload, head_api, pr)
+        findings, scanned = scan_pr(guard, base, nload, head_api, pr, allow)
     except Refusal as r:
         return refuse(r, mode)
     except SystemExit as exc:  # gh_api's loud stops (no token, a network failure): the message is the client's, never PR text
         return refuse(Refusal("api-failure", str(exc)[:200]), mode)
     unscannable = sum(1 for f in findings if f[3] == "unscannable-file")
     print(scope_line(pr, scanned, unscannable, states, nload, len(rules)))
+    if entries:
+        print(f"leak-check allowed-terms: entries={len(entries)} suppressed={sum(allow.counts.values())} per family: {dict(sorted(allow.counts.items()))}; the words are not printed")
+    if entries and (allow.checks.reached or allow.lines_over):
+        print(
+            f"leak-check allowed-terms bound: compiled-checks={len(allow.checks.compiled)} of {MAX_COMPILED_CHECKS}, "
+            f"lines-over-{MAX_CANDIDATES_PER_LINE}-candidates={allow.lines_over}; the affected findings stay red"
+        )
     if findings:
         report(guard, findings)
         print(f"::error::leak-check: {len(findings)} finding(s); see the rule names above")
         return 1
+    try:
+        write_digest_output(env, pr)  # only here: the pull request was read in full and scanned with no finding
+    except Refusal as r:
+        return refuse(r, mode)
     print(
         "RESULT: green. No rule of the named vocabulary matched in the title, body, head branch name, commit messages and identities or changed files. This is a lexical tripwire over the named vocabulary: a name nobody added passes untouched."
     )

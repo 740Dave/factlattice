@@ -3,12 +3,17 @@ exists (the development repository, which maps it to `.github/workflows/` of the
 workflows are the public set). Every lint PARSES THE YAML (no text grep over the file), and each has a planted violation that turns it red: a mutation of the real public
 file or an inline YAML string.
 
-    L1 (public set)  a job of a workflow triggered by `pull_request` has `runs-on` exactly the string `ubuntu-latest`.
+    L1 (public set)  a job of a workflow triggered by `pull_request` (or the review events, or using `workflow_call`) has `runs-on` exactly the string `ubuntu-latest`.
     L2 (public set)  (a) a job that runs PR code holds no `secrets.` reference and no write permission; (b) in a `pull_request` or `pull_request_target` workflow, a job that
-                     holds any secret or any write permission checks out only the base, and runs no `gh pr checkout` or fetch of `refs/pull/`.
+                     holds any secret or any write permission checks out only the base, and runs no `gh pr checkout` or fetch of `refs/pull/`; the one exception is the shared
+                     leak-check workflow's job, which may check out only `repository: ${{ job.workflow_repository }}` with `ref: ${{ job.workflow_sha }}` (L2_OWN_CHECKOUT).
+                     (e) in a workflow triggered by `pull_request`, `pull_request_review` or `pull_request_review_comment`, NO `secrets` reference anywhere (workflow-level keys and every
+                     job, whatever its checkout); `github.token` is allowed. The context name is matched in any case.
                      (d) the overlay secret (OVERLAY_SECRET) is referenced by no job and no workflow-level key except the one named job in L2_SECRET_EXCEPTIONS, which is
                      triggered by `pull_request_target` alone, names an environment, runs on the literal runner, holds read permissions only, checks out the base only (no `ref`,
-                     no `repository`), uses no action but actions/checkout, and passes the secret only through a step's `env:` to a staged script.
+                     no `repository`), uses no action but actions/checkout, and passes the secret only through a step's `env:` to a staged script. The shared leak-check workflow's job
+                     is a second holder shape: its triggers are `workflow_call` alone, `on.workflow_call` declares exactly the input `allowed_terms`, the one output `pr_text_sha256` (its value, the job's output and the script step's id each pinned exactly) and the
+                     secret, and its checkout is the one own-repository form (see L2 (c)).
     L3 (public set)  the self-hosted (non-literal) job carries the head.repo condition, and its first step is the API re-check: a `run:` step with no `if:` and no
                      `continue-on-error`, that exits non-zero on a mismatch (the step is also RUN here, against a fake `gh`).
     L4 (public set)  no `${{ }}` in a `run:` string or a github-script `script:` except a short allow-list of contexts that carry no author text.
@@ -48,9 +53,96 @@ def workflow_files(directory):
     return sorted(os.path.join(directory, f) for f in os.listdir(directory) if f.endswith((".yml", ".yaml")))
 
 
+YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+YAML_BOOL_TAG = "tag:yaml.org,2002:bool"
+
+
+def yaml_event_features(text):
+    """An alias, an anchor or an explicit tag, from the parse events."""
+    out = set()
+    for ev in yaml.parse(text):
+        line = ev.start_mark.line + 1
+        if isinstance(ev, yaml.AliasEvent):
+            out.add(("an alias", line))
+        if getattr(ev, "anchor", None):
+            out.add(("an anchor", line))
+        if getattr(ev, "tag", None):
+            out.add(("an explicit tag", line))
+    return out
+
+
+def yaml_scalar_features(node, is_key):
+    if node.tag == YAML_MERGE_TAG:
+        return {("a merge key", node.start_mark.line + 1)}
+    if not is_key and node.tag == YAML_BOOL_TAG and node.value not in ("true", "false"):
+        return {("a boolean spelled for YAML 1.1 only", node.start_mark.line + 1)}
+    return set()
+
+
+def built_key(node):
+    """The Python value PyYAML builds for a scalar key node (`on` and `yes` both build True; `1` and `01` both build 1); None when it cannot be built or hashed."""
+    try:
+        value = yaml.SafeLoader("").construct_object(node, deep=True)
+        hash(value)
+        return (value,)
+    except Exception:
+        return None
+
+
+def yaml_node_features(root):
+    """A merge key, a duplicate key in one mapping (`on` and `"on"` are the same key), two keys of one mapping that build the same value once YAML has resolved them (`on` and `yes`,
+    `1` and `01`, `null` and `~`: the construction would keep only one of them), a mapping key that is not a scalar, and a YAML 1.1-only boolean value, from the composed nodes."""
+    out = set()
+    seen = set()
+
+    def walk(node, is_key=False):
+        if id(node) in seen:
+            return
+        seen.add(id(node))
+        if isinstance(node, yaml.ScalarNode):
+            out.update(yaml_scalar_features(node, is_key))
+        elif isinstance(node, yaml.MappingNode):
+            keys, built = set(), set()
+            for k, v in node.value:
+                if not isinstance(k, yaml.ScalarNode):
+                    out.add(("a mapping key that is not a scalar", k.start_mark.line + 1))
+                elif k.value in keys:
+                    out.add(("a duplicate key", k.start_mark.line + 1))
+                else:
+                    keys.add(k.value)
+                    value = built_key(k)
+                    if value is not None and value in built:
+                        out.add(("two keys that construct to the same value", k.start_mark.line + 1))
+                    built.add(value)
+                walk(k, True)
+                walk(v)
+        elif isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                walk(item)
+
+    walk(root)
+    return out
+
+
+def yaml_features(text):
+    """[(what, line)] for the YAML features this lint cannot judge the way GitHub would, found on the parse events and on the composed NODES (before the loaded workflow is used, so a
+    key that the construction would drop is reported from the nodes): a merge key (`<<`), an anchor, an alias, an explicit tag, a duplicate key in one mapping (`on` and `"on"` count as
+    the same key), two keys of one mapping that build the same Python value (`on` and `yes`), a mapping key that is not a scalar, and a value written as a YAML 1.1-only boolean (`yes`,
+    `no`, `on`, `off`, `True`: only `true` and `false` are accepted). Every level of the document is walked."""
+    return sorted(yaml_event_features(text) | yaml_node_features(yaml.compose(text)), key=lambda f: (f[1], f[0]))
+
+
+class Loaded(dict):
+    """A parsed workflow that carries the node-level YAML findings of its own text (`features`), so the lints that take the parsed workflow can report them."""
+
+    features = ()
+
+
 def load_text(text):
     wf = yaml.safe_load(text)
     assert isinstance(wf, dict) and isinstance(wf.get("jobs"), dict), "not a workflow: no jobs mapping"
+    wf = Loaded(wf)
+    wf.features = yaml_features(text)
     return wf
 
 
@@ -84,7 +176,10 @@ REFUSED_TRIGGERS = {
 # The named exceptions to the allow-list: a FILE NAME maps to the refused triggers that file alone may use, each with the reason it is safe THERE and the exact `types` it may
 # run on. The rule that makes it safe is the same for each: the workflow reads only ids from the event and the text through the API, checks out the default branch (an explicit
 # ref) and nothing of a PR, and runs the base code; L2 (d) pins each job's shape. Any other file using one of these triggers stays refused, with its reason from REFUSED_TRIGGERS.
+# The shared leak-check workflow is named for `workflow_call` alone (an entry whose `types` is None); every other file using `workflow_call` stays refused with the reason it has in REFUSED_TRIGGERS.
 CC = "comment-containment.yml"
+SHARED = "shared-leak-check.yml"  # the one reusable workflow (the maintainers' ruling of 2026-11-27 on the name); its source is publish/github/workflows/shared-leak-check.yml
+SHARED_HOLDER = (SHARED, "leak-check")  # the shared file's one holder job
 L0_EXCEPTIONS = {
     CC: {
         "issue_comment": {
@@ -95,7 +190,15 @@ L0_EXCEPTIONS = {
             "types": ["opened", "edited"],
             "reason": "the same for an issue's number: its title and body are read through the API as data and never reach a shell",
         },
-    }
+    },
+    SHARED: {
+        "workflow_call": {
+            "types": None,  # `workflow_call` has no activity types
+            "reason": "the shared leak-check workflow is the one reusable workflow of the public set: it declares exactly one input (`allowed_terms`) and one secret, checks out only its own repository "
+            "at the sha its caller pinned (`job.workflow_repository`, `job.workflow_sha`; never the caller's code or a PR ref), and reads the pull request through the API as data; "
+            "L2 (d) pins its whole shape and L1 its runner, so the rules here judge it by what the file itself declares",
+        },
+    },
 }
 # `schedule` is allowed everywhere; for the file named here it is pinned too: exactly this one cron line, and the file's triggers are exactly its exceptions plus `schedule`. The review events
 # are NOT in the table: their runs execute on a PR's merge ref, where the workflow file is the PR's own and a default-branch-only environment refuses the run, so they stay refused for
@@ -134,8 +237,9 @@ def checkout_steps(job):
 # ---------------------------------------------------------------------------------------------------------------------------------- L1
 def l1_findings(name, wf):
     """L1. In a workflow triggered by `pull_request`, `pull_request_review` or `pull_request_review_comment`, every job's `runs-on` is the literal string `ubuntu-latest`: a `vars.` reference, any other
-    expression, a list, a mapping or another label is refused (a repository variable must not be able to move PR code onto a self-hosted runner)."""
-    if not events(wf) & MERGE_REF_EVENTS:
+    expression, a list, a mapping or another label is refused (a repository variable must not be able to move PR code onto a self-hosted runner). A workflow that uses `workflow_call` is
+    judged the same way (the shared leak-check workflow's every job runs on the literal, whatever its caller's event); L0 refuses `workflow_call` in any other file, and L1 adds its finding there too."""
+    if not events(wf) & (MERGE_REF_EVENTS | {"workflow_call"}):
         return []
     return [
         f"L1 {name}: job {j!r} runs-on {job.get('runs-on')!r} (must be the literal {LITERAL})"
@@ -148,7 +252,7 @@ def l1_findings(name, wf):
 HEAD_REF = re.compile(
     r"github\s*\.\s*head_ref|github\s*\.\s*event\s*\.\s*pull_request\s*\.\s*head|github\s*\.\s*event\s*\.\s*workflow_run\s*\.\s*head|refs/pull/"
 )
-SECRET_WORD = re.compile(r"\bsecrets\b")
+SECRET_WORD = re.compile(r"\bsecrets\b", re.I)  # GitHub context names are case-insensitive: `SECRETS.X` is a secrets reference
 EXPR_BODY = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 
 
@@ -215,6 +319,14 @@ L2_EXCEPTIONS = {
         "queue",
     ): "the same: the write job runs the default branch's scripts only, whatever ref the event came from",
 }
+# The one job that may check out something other than the base: the shared leak-check workflow's job checks out ITS OWN repository at the sha its caller pinned, in exactly this form
+# (both keys, the literal strings, no other value: never the caller's code, never a PR ref). Every other job that holds a secret, a write permission or the default token stays under the
+# old rule above. L2 (d) applies the same form to the job's holder entry (holder_step_findings).
+OWN_CHECKOUT = {"repository": "${{ job.workflow_repository }}", "ref": "${{ job.workflow_sha }}"}
+L2_OWN_CHECKOUT = {
+    SHARED_HOLDER: "the shared workflow runs in its callers' repositories, so its own scripts are obtained by checking out the repository that holds the workflow file at the commit of that file "
+    "(`job.workflow_repository`, `job.workflow_sha`), never the caller's repository, never a PR ref and never a default checkout",
+}
 # The secrets of the public set that only a named job may reference (L2 (d)). A secret's holders are listed with the reason in L2_SECRET_EXCEPTIONS, and each holder's whole shape
 # (its workflow's triggers, its environment, the one script and subcommand it runs) is in HOLDER_SHAPE. The names are constants here, in the workflow headers and in the scripts;
 # renaming one is a change to all of them.
@@ -244,8 +356,28 @@ L2_SECRET_EXCEPTIONS = {
         CC,
         "alert",
     ): "holds the token that opens an issue in the overlay repository and nothing else: it runs one subcommand of the base script on rule names, a count and an address that the detect job handed on, each checked against a fixed shape by the script",
+    SHARED_HOLDER: "the shared leak-check workflow, called by each consumer's thin calling job with that consumer's read-only overlay token passed by name: it reads the private rules from the overlay repository "
+    "and the pull request (title, body, commit messages, file blobs) through the API as data, checks out only its own repository at the sha its caller pinned (`job.workflow_repository`, "
+    "`job.workflow_sha`; never the caller's code or a PR ref), declares exactly one input (`allowed_terms`) and exactly the one secret, and runs one staged script",
 }
 PR_TARGET = frozenset({"pull_request_target"})
+
+
+def shape_keys(workflow, job, script, env, checkout=("uses", "with"), with_=("persist-credentials",)):
+    """The keys one holder may have at each level (every other key is a finding that names it): the workflow, the job, the checkout step and its `with:`, the script step and its `env:`."""
+    return {
+        "workflow": frozenset(workflow),
+        "job": frozenset(job),
+        "checkout": frozenset(checkout),
+        "with": frozenset(with_),
+        "script": frozenset(script),
+        "env": frozenset(env),
+    }
+
+
+_JOB = ("environment", "name", "permissions", "runs-on", "steps", "timeout-minutes")
+_JOB_GATED = _JOB + ("if", "needs")  # the comment workflow's minimise and alert jobs are gated by `if:` and `needs:` today
+_CC_WORKFLOW = ("name", "on", "permissions", "jobs")
 HOLDER_SHAPE = {
     ("leak-check.yml", "leak-check"): {
         "secret": OVERLAY_SECRET,
@@ -254,6 +386,9 @@ HOLDER_SHAPE = {
         "script": "leak_check.py",
         "subcommand": None,
         "ref": None,
+        "keys": shape_keys(
+            ("name", "on", "permissions", "concurrency", "jobs"), _JOB, ("env", "name", "run"), ("GITHUB_TOKEN", "LC_OVERLAY_REPO", OVERLAY_SECRET)
+        ),
     },
     (CC, "detect"): {
         "secret": OVERLAY_SECRET,
@@ -262,6 +397,7 @@ HOLDER_SHAPE = {
         "script": "comment_containment.py",
         "subcommand": "detect",
         "ref": None,
+        "keys": shape_keys(_CC_WORKFLOW, _JOB + ("outputs",), ("env", "id", "name", "run"), ("GITHUB_TOKEN", "LC_OVERLAY_REPO", OVERLAY_SECRET)),
     },
     (CC, "minimise"): {
         "secret": MINIMISE_SECRET,
@@ -270,6 +406,7 @@ HOLDER_SHAPE = {
         "script": "comment_containment.py",
         "subcommand": "minimise",
         "ref": None,
+        "keys": shape_keys(_CC_WORKFLOW, _JOB_GATED, ("env", "name", "run"), ("CC_HITS", MINIMISE_SECRET)),
     },
     (CC, "alert"): {
         "secret": ALERT_SECRET,
@@ -278,11 +415,85 @@ HOLDER_SHAPE = {
         "script": "comment_containment.py",
         "subcommand": "alert",
         "ref": None,
+        "keys": shape_keys(
+            _CC_WORKFLOW,
+            _JOB_GATED,
+            ("env", "name", "run"),
+            ("CC_DETECT_RESULT", "CC_GAP", "CC_HITS", "CC_MINIMISE_RESULT", "CC_OVERFLOW", "CC_REFUSED", "LC_OVERLAY_REPO", ALERT_SECRET),
+        ),
+    },
+    # The shared workflow's holder: called by other repositories' workflows, so its trigger is `workflow_call` alone; it declares exactly the inputs and secrets named here (checked by
+    # shared_shape_findings); its checkout is the one form of OWN_CHECKOUT (L2_OWN_CHECKOUT), so `ref` stays None for the rest of the rule; the declared input may reach only its script's `env:`.
+    SHARED_HOLDER: {
+        "secret": OVERLAY_SECRET,
+        "triggers": frozenset({"workflow_call"}),
+        "environment": "leak-check",
+        "script": "leak_check.py",
+        "subcommand": None,
+        "ref": None,
+        "inputs": ("allowed_terms",),
+        "declared_secrets": (OVERLAY_SECRET,),
+        # `strict` adds what only a reusable file needs: exactly one job; the node-level YAML findings; the one declared input pinned exactly (optional, a string, default the empty
+        # JSON list, so that with none passed nothing is suppressed); the secret declaration exact; the one place an `inputs.` expression may be (the value of the script step's env
+        # key ALLOWED_TERMS, exactly `${{ inputs.allowed_terms }}`); and no `${{ }}` outside the checkout's two keys and the script step's env values.
+        "strict": True,
+        "input_pin": {"allowed_terms": {"type": "string", "required": False, "default": "[]"}},
+        "input_env": {"ALLOWED_TERMS": "allowed_terms"},
+        # The one output: the `workflow_call` output, the job output and the id of the script step that writes it, each pinned to the exact value below (an
+        # expression of exactly that form and nothing else; a `description` that is a string is the only other key of the `workflow_call` output). The script's own tests pin what it writes.
+        "call_outputs": {"pr_text_sha256": "${{ jobs.leak-check.outputs.pr_text_sha256 }}"},
+        "job_outputs": {"pr_text_sha256": "${{ steps.scan.outputs.pr_text_sha256 }}"},
+        "output_step_id": "scan",
+        "job_output_expressions": frozenset({"steps.scan.outputs.pr_text_sha256"}),
+        "workflow_call_keys": frozenset({"inputs", "outputs", "secrets"}),
+        "keys": shape_keys(
+            ("name", "on", "permissions", "jobs"),
+            _JOB + ("outputs",),
+            ("env", "id", "name", "run"),
+            ("GITHUB_TOKEN", "LC_OVERLAY_REPO", OVERLAY_SECRET, "ALLOWED_TERMS"),
+            with_=("persist-credentials", "repository", "ref"),
+        ),
     },
 }
 FORBIDDEN_RUN = re.compile(
     r"\bgit\s+(fetch|checkout|pull|switch|clone)\b|\bgh\s+(pr\s+checkout|co)\b|refs/pull/|\bpull/[0-9$]+[A-Za-z_]*/head\b"
 )
+
+
+def pr_workflow_secret_findings(name, wf):
+    """L2 (e): see l2_findings."""
+    out = []
+    if events(wf) & MERGE_REF_EVENTS:
+        # L2 (e): the workflow runs on the PR's merge ref, so its file is the PR's own and no job of it may reference a secret, PR-code job or not. A workflow-level key reaches
+        # every job. The PR-code jobs are reported by (a) below, so each is named once. `secrets.GITHUB_TOKEN` is a `secrets` reference here as in (a): it is refused too.
+        for k, v in wf.items():
+            if k != "jobs" and references_secrets({k: v}):
+                out.append(f"L2 {name}: workflow-level key {k!r} references secrets in a workflow that runs on a pull request (no secret may be named anywhere in it)")
+        for j, job in wf["jobs"].items():
+            if not runs_pr_code(wf, job) and references_secrets(job):
+                out.append(f"L2 {name}: job {j!r} references secrets in a workflow that runs on a pull request (no secret may be named anywhere in it)")
+    return out
+
+
+def secret_job_checkout_findings(name, j, job):
+    """L2 (c)'s checkout rule for a job that holds a secret, a write permission or the default token: no `ref` and no `repository` (the default branch by explicit `ref` for a job named in
+    L2_EXCEPTIONS); a job named in L2_OWN_CHECKOUT must name exactly OWN_CHECKOUT's two literal strings instead."""
+    out = []
+    for s in checkout_steps(job):
+        w = s.get("with") or {}
+        if (name, j) in L2_OWN_CHECKOUT:
+            if (w.get("repository"), w.get("ref")) != (OWN_CHECKOUT["repository"], OWN_CHECKOUT["ref"]):
+                out.append(
+                    f"L2 {name}: job {j!r} holds a secret, a write permission or the default token and checks out `repository: {w.get('repository')}` with `ref: {w.get('ref')}` "
+                    f"(this job may check out only `repository: {OWN_CHECKOUT['repository']}` with `ref: {OWN_CHECKOUT['ref']}`)"
+                )
+            continue
+        ref = w.get("ref")
+        if ref is not None and not ((name, j) in L2_EXCEPTIONS and ref == DEFAULT_BRANCH_REF):
+            out.append(f"L2 {name}: job {j!r} holds a secret, a write permission or the default token and checks out `ref: {ref}` (no `ref` is allowed)")
+        if w.get("repository") is not None:
+            out.append(f"L2 {name}: job {j!r} holds a secret, a write permission or the default token and checks out another `repository`")
+    return out
 
 
 def l2_findings(name, wf):
@@ -292,10 +503,13 @@ def l2_findings(name, wf):
     L2 (b). EVERY job of EVERY workflow, whatever its trigger, declares `permissions:` on the job itself (none may rely on the repository's default token).
     L2 (c). A job that holds a secret, a write permission or the default token (holds_secret_or_write) uses actions/checkout only with no `ref` and no `repository`, and its
     run text never runs `git fetch`, `git checkout`, `git pull`, `git switch`, `git clone`, `gh pr checkout` or `gh co`, nor names `refs/pull/` or `pull/<n>/head`. A job named
-    in L2_EXCEPTIONS may check out `ref: ${{ github.event.repository.default_branch }}` (the reason is in the table).
-    LIMITS: `secrets: inherit` and a reusable workflow are not followed; `github.token` is not a `secrets` reference and is allowed (it is bounded by the job's permissions);
+    in L2_EXCEPTIONS may check out `ref: ${{ github.event.repository.default_branch }}` (the reason is in the table). A job named in L2_OWN_CHECKOUT (the shared leak-check workflow's one
+    job) is not under that sentence: every checkout of it must name BOTH `repository: ${{ job.workflow_repository }}` and `ref: ${{ job.workflow_sha }}`, those literal strings and no other value.
+    L2 (e). In a workflow triggered by `pull_request`, `pull_request_review` or `pull_request_review_comment`, NO `secrets` reference anywhere: not at workflow level (`env`, ...), not
+    in any job, whether or not the job runs PR code. Other triggers keep the named-holder rules of l2_secret_findings.
+    LIMITS: `secrets: inherit` and a job's `uses:` of a reusable workflow are not followed; `github.token` is not a `secrets` reference and is allowed (it is bounded by the job's permissions);
     run text is matched by spelling, so a fetch hidden in a script the step calls is not seen (those scripts are not read)."""
-    out = []
+    out = pr_workflow_secret_findings(name, wf)
     for j, job in wf["jobs"].items():
         if runs_pr_code(wf, job):
             if references_secrets(job):
@@ -315,17 +529,7 @@ def l2_findings(name, wf):
             out.append(f"L2 {name}: job {j!r} declares no `permissions:` (it would hold the repository's default token)")
         if not holds_secret_or_write(wf, job):
             continue
-        for s in checkout_steps(job):
-            w = s.get("with") or {}
-            ref = w.get("ref")
-            if ref is not None and not ((name, j) in L2_EXCEPTIONS and ref == DEFAULT_BRANCH_REF):
-                out.append(
-                    f"L2 {name}: job {j!r} holds a secret, a write permission or the default token and checks out `ref: {ref}` (no `ref` is allowed)"
-                )
-            if w.get("repository") is not None:
-                out.append(
-                    f"L2 {name}: job {j!r} holds a secret, a write permission or the default token and checks out another `repository`"
-                )
+        out += secret_job_checkout_findings(name, j, job)
         for s in job.get("steps", []):
             text = f"{s.get('run', '')} {yaml.safe_dump(s.get('with') or {})}"
             m = FORBIDDEN_RUN.search(text)
@@ -335,12 +539,14 @@ def l2_findings(name, wf):
 
 
 STAGED_SCRIPT_RUN = re.compile(r"python3 \.github/workflows/scripts/[A-Za-z0-9_]+\.py( [a-z]+)?( --[a-z-]+[ =][0-9.]+)*")
-DYNAMIC_SECRETS = re.compile(r"\bsecrets\b(?!\s*\.\s*[A-Za-z_])")
+DYNAMIC_SECRETS = re.compile(r"\bsecrets\b(?!\s*\.\s*[A-Za-z_])", re.I)
 # The only expressions a holder job's `env:` values and `outputs:` may hold: the job's read-only token, a secret (checked separately to be its own), an earlier job's output or
 # result, and its own step's output. Nothing the event carries (a comment's text, a title) can reach a holder's environment by this route.
 HOLDER_EXPRESSION = re.compile(
     r"github\.token|secrets\.[A-Z_]+|needs\.[a-z-]+\.outputs\.[a-z]+|needs\.[a-z-]+\.result|steps\.[a-z]+\.outputs\.[a-z]+"
 )
+INPUTS_WORD = re.compile(r"\binputs\b", re.I)  # the `inputs` context in any spelling: `inputs.x`, `INPUTS.x`, `inputs['x']`, `toJSON(inputs)`, `github.event.inputs.x`
+INPUT_EXPRESSION = "${{ inputs.allowed_terms }}"
 NEEDS_REF = re.compile(r"needs\.([a-z-]+)\.(outputs\.[a-z]+|result)")
 STEPS_REF = re.compile(r"steps\.([a-z]+)\.outputs\.[a-z]+")
 
@@ -373,7 +579,13 @@ def holder_step_findings(name, wf, j, k, s, spec):
         out.append(f"L2 {name}: holder {j!r} step {k + 1} uses {uses.split('@')[0]!r} (only actions/checkout may run beside the secret)")
     if uses.startswith("actions/checkout@"):
         w = s.get("with") or {}
-        if w.get("ref") != spec["ref"] or w.get("repository") is not None:
+        if (name, j) in L2_OWN_CHECKOUT:
+            if (w.get("repository"), w.get("ref")) != (OWN_CHECKOUT["repository"], OWN_CHECKOUT["ref"]):
+                out.append(
+                    f"L2 {name}: holder {j!r} checks out `repository: {w.get('repository')}` with `ref: {w.get('ref')}` "
+                    f"(it may check out only `repository: {OWN_CHECKOUT['repository']}` with `ref: {OWN_CHECKOUT['ref']}`)"
+                )
+        elif w.get("ref") != spec["ref"] or w.get("repository") is not None:
             out.append(f"L2 {name}: holder {j!r} checks out with a `ref` or a `repository` other than the base's own (the `ref` must be {spec['ref']!r})")
         if w.get("persist-credentials") is not False:
             out.append(f"L2 {name}: holder {j!r}: the checkout must set `persist-credentials: false`")
@@ -384,7 +596,8 @@ def holder_step_findings(name, wf, j, k, s, spec):
         out.append(f"L2 {name}: holder {j!r} step {k + 1} names a secret other than its own {spec['secret']} in its `env:`")
     if mentions_any_secret(env) and not STAGED_SCRIPT_RUN.fullmatch(str(s.get("run", "")).strip()):
         out.append(f"L2 {name}: holder {j!r} step {k + 1} passes the secret to something other than one staged script")
-    out += expression_findings(name, wf, j, f"step {k + 1} `env:`", env.values(), spec)
+    judged = [v for key, v in env.items() if not (spec.get("input_env", {}).get(key) and v == INPUT_EXPRESSION)]  # the one place an input may be read, judged by shape_findings
+    out += expression_findings(name, wf, j, f"step {k + 1} `env:`", judged, spec)
     return out
 
 
@@ -398,7 +611,9 @@ def expression_findings(name, wf, j, where, values, spec):
     for v in values:
         for body in EXPR_BODY.findall(str(v)):
             e = " ".join(body.split())
-            if HOLDER_EXPRESSION.fullmatch(e) is None:
+            if e in spec.get("job_output_expressions", ()):
+                ok = e.split(".")[1] in own_steps  # the entry's one step output, named exactly (its name is not a word of the general pattern)
+            elif HOLDER_EXPRESSION.fullmatch(e) is None:
                 ok = False
             elif e.startswith("secrets."):
                 ok = e == f"secrets.{spec['secret']}"
@@ -415,8 +630,39 @@ def expression_findings(name, wf, j, where, values, spec):
     return out
 
 
+def key_name(k):
+    return "on" if k is True else str(k)  # YAML 1.1 reads the key `on` as a boolean
+
+
+def key_findings(name, where, node, allowed):
+    """Every key of the mapping `node` that is not in `allowed` is a finding that names it: the holder shape is an allow-list of keys, so a key nobody thought of (`if`, `continue-on-error`,
+    `shell`, `working-directory`, `container`, `services`, `env`, `strategy`...) is refused by being absent from the list."""
+    if not isinstance(node, dict):
+        return []
+    return [
+        f"L2 {name}: {where} has the key {key_name(k)!r}, which is not on this holder's allow-list of keys {sorted(allowed)}"
+        for k in node
+        if key_name(k) not in allowed
+    ]
+
+
+def holder_key_findings(name, j, job, spec):
+    """The allow-list at the levels of one holder job: its job keys, and per step the checkout's keys and `with:` keys or the script step's keys and `env:` keys."""
+    keys = spec["keys"]
+    out = key_findings(name, f"holder {j!r}", job, keys["job"])
+    for k, s in enumerate(job.get("steps", [])):
+        if not isinstance(s, dict):
+            continue
+        where = f"holder {j!r} step {k + 1}"
+        if str(s.get("uses", "")).startswith("actions/checkout@"):
+            out += key_findings(name, where, s, keys["checkout"]) + key_findings(name, f"{where} `with:`", s.get("with"), keys["with"])
+        else:
+            out += key_findings(name, where, s, keys["script"]) + key_findings(name, f"{where} `env:`", s.get("env"), keys["env"])
+    return out
+
+
 def holder_job_findings(name, wf, j, job, spec):
-    out = []
+    out = holder_key_findings(name, j, job, spec)
     if events(wf) != spec["triggers"]:
         out.append(
             f"L2 {name}: holder {j!r}: the workflow has triggers {sorted(events(wf))} (this holder's workflow runs on {sorted(spec['triggers'])} alone)"
@@ -456,20 +702,188 @@ def holder_job_findings(name, wf, j, job, spec):
     return out
 
 
+def declared_workflow_call(wf):
+    """`on.workflow_call` of the workflow as a mapping (empty when the trigger is not a mapping or `workflow_call` holds none)."""
+    on = wf.get("on", wf.get(True))
+    wc = on.get("workflow_call") if isinstance(on, dict) else None
+    return wc if isinstance(wc, dict) else {}
+
+
+def shared_declaration_findings(name, wf, spec):
+    """`on.workflow_call` of the shared file, exactly: only the keys `inputs` and `secrets`; the inputs are exactly the entry's, each declared exactly as the entry's `input_pin` says (type,
+    `required` and default, with an optional string `description` and no other key: the input is optional, and with none passed nothing is suppressed); the secrets are exactly the
+    entry's, each `{required: true}` and nothing else."""
+    out = []
+    wc = declared_workflow_call(wf)
+    out += key_findings(name, "`on.workflow_call`", wc, spec["workflow_call_keys"])
+    inputs, secrets = wc.get("inputs"), wc.get("secrets")
+    if not isinstance(inputs, dict) or sorted(map(key_name, inputs)) != sorted(spec["inputs"]):
+        out.append(f"L2 {name}: declares workflow_call inputs {sorted(map(key_name, inputs)) if isinstance(inputs, dict) else inputs!r} (this file declares exactly {sorted(spec['inputs'])})")
+    else:
+        for iname, pin in spec["input_pin"].items():
+            decl = inputs[iname]
+            body = {k: v for k, v in decl.items() if k != "description"} if isinstance(decl, dict) else None
+            exact = body is not None and body == pin and all(type(body[k]) is type(v) for k, v in pin.items())
+            if not exact or not isinstance(decl.get("description", ""), str):
+                out.append(
+                    f"L2 {name}: declares workflow_call input {iname!r} as {decl!r} (this file declares exactly {pin!r}, with an optional string `description`: "
+                    f"optional, and with none passed nothing is suppressed)"
+                )
+    if not isinstance(secrets, dict) or sorted(map(key_name, secrets)) != sorted(spec["declared_secrets"]) or any(v != {"required": True} for v in secrets.values()):
+        out.append(
+            f"L2 {name}: declares workflow_call secrets {sorted(map(key_name, secrets)) if isinstance(secrets, dict) else secrets!r} "
+            f"(this file declares exactly {sorted(spec['declared_secrets'])}, each as `required: true` and nothing else)"
+        )
+    return out
+
+
+def shared_outputs_findings(name, wf, j, spec):
+    """The shared file's one output, exactly: `on.workflow_call.outputs` holds exactly the entry's keys, each `{value: <the entry's expression>}` with an optional
+    string `description` and no other key; the job's `outputs:` is exactly the entry's mapping (each value exactly the entry's expression); and the script step (step 2) carries the id the
+    entry names (the job output reads that step) while the checkout step carries none. A second output, another value, a spacing variant or a literal is a finding."""
+    out = []
+    outputs = declared_workflow_call(wf).get("outputs")
+    want = spec["call_outputs"]
+    if not isinstance(outputs, dict) or sorted(map(key_name, outputs)) != sorted(want):
+        out.append(f"L2 {name}: declares workflow_call outputs {sorted(map(key_name, outputs)) if isinstance(outputs, dict) else outputs!r} (this file declares exactly {sorted(want)})")
+    else:
+        for oname, expr in want.items():
+            decl = outputs[oname]
+            body = {k: v for k, v in decl.items() if k != "description"} if isinstance(decl, dict) else None
+            if body != {"value": expr} or not isinstance(body["value"], str) or not isinstance(decl.get("description", ""), str):
+                out.append(f"L2 {name}: declares workflow_call output {oname!r} as {decl!r} (this file declares exactly `value: {expr}`, with an optional string `description` and no other key)")
+    job = (wf["jobs"].get(j) or {})
+    jo = job.get("outputs") if isinstance(job, dict) else None
+    if jo != spec["job_outputs"] or not (isinstance(jo, dict) and all(isinstance(v, str) for v in jo.values())):
+        out.append(f"L2 {name}: job {j!r} has `outputs:` {jo!r} (this file's job has exactly {spec['job_outputs']!r})")
+    steps = job.get("steps") if isinstance(job, dict) else None
+    ids = [(s.get("id") if isinstance(s, dict) else None) for s in steps] if isinstance(steps, list) else []
+    if ids != [None, spec["output_step_id"]]:
+        out.append(f"L2 {name}: the step ids of {j!r} are {ids!r} (the script step, step 2, has the id {spec['output_step_id']!r} and the checkout step none)")
+    return out
+
+
+def shared_job_findings(name, wf, j, spec):
+    """The shared file has exactly ONE job (so REQ-OWN-CHECKOUT holds by construction: no other job exists to check out the caller's repository or a PR head), and no job calls another
+    workflow: a job with `uses:` or `secrets:` (`secrets: inherit` among them) is refused for that, with its own reason."""
+    out = [] if j in wf["jobs"] else [f"L2 {name}: the file has no job {j!r} (the holder this file is named for)"]
+    for other, job in wf["jobs"].items():
+        if other != j:
+            out.append(f"L2 {name}: job {other!r}: this file has exactly one job, {j!r} (a second job is not on the allow-list)")
+        if isinstance(job, dict) and ("uses" in job or "secrets" in job):
+            out.append(
+                f"L2 {name}: job {other!r} calls another workflow (`uses:`) or passes `secrets:` (`secrets: inherit` among them): "
+                f"this file calls no other workflow and passes its secret to none"
+            )
+    return out
+
+
+def string_positions(node, path=()):
+    """[(path, kind, text)] for every string of the document, keys and values, with the path of mapping keys and list indexes that leads to it."""
+    out = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            out += [(path + (key_name(k),), "key", str(k))] if isinstance(k, str) else []
+            out += string_positions(v, path + (key_name(k),))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            out += string_positions(v, path + (i,))
+    elif isinstance(node, str):
+        out.append((path, "value", node))
+    return out
+
+
+def shared_expression_findings(name, wf, j, spec):
+    """Where an expression may be, in the shared file. `inputs` (any spelling) is read in exactly ONE place: the value of the single declared env key of the script step, as exactly
+    `${{ inputs.allowed_terms }}`. Any other `${{ }}` is allowed only as the checkout's `repository` and `ref` (their exact form is judged by L2 (c) and (d)), as a value of the script
+    step's `env:` (judged by the holder's expression allow-list) and as the value of the entry's one `workflow_call` output and of its one job output, each exactly the entry's expression."""
+    (env_key,) = spec["input_env"]
+    at = ("jobs", j, "steps", 1, "env", env_key)
+    own_outputs = {("on", "workflow_call", "outputs", o, "value"): e for o, e in spec["call_outputs"].items()} | {("jobs", j, "outputs", o): e for o, e in spec["job_outputs"].items()}
+    out = []
+    for path, kind, text in string_positions(wf):
+        bodies = EXPR_BODY.findall(text)
+        if not bodies:
+            continue
+        where = ".".join(str(x) for x in path)
+        if kind == "value" and own_outputs.get(path) == text:
+            continue  # the entry's one output, each at its one place and exactly this expression (shared_outputs_findings judges the rest)
+        if any(INPUTS_WORD.search(b) for b in bodies) and not (kind == "value" and path == at and text == INPUT_EXPRESSION):
+            out.append(
+                f"L2 {name}: `inputs` is read at {where}, which is not on the allow-list (this file reads an input in one place only: the value of the script step's env key "
+                f"{env_key}, exactly `{INPUT_EXPRESSION}`)"
+            )
+        elif kind == "key" or not (path[:5] == ("jobs", j, "steps", 1, "env") or path[:4] == ("jobs", j, "steps", 0) and path[4:5] == ("with",)):
+            out.append(f"L2 {name}: an expression at {where} is not on the allow-list (only the checkout's `repository` and `ref` and the script step's `env:` values may hold one)")
+    return out
+
+
+def shared_input_env_findings(name, wf, j, spec):
+    """The script step's env MUST hold the declared input's key with exactly `${{ inputs.allowed_terms }}`: a missing key, a literal list or any other value is a finding (without it
+    one allowed-terms list would apply to every caller, or none could be passed)."""
+    (env_key,) = spec["input_env"]
+    steps = (wf["jobs"].get(j) or {}).get("steps")
+    step = steps[1] if isinstance(steps, list) and len(steps) > 1 else None
+    env = step.get("env") if isinstance(step, dict) else None
+    value = env.get(env_key) if isinstance(env, dict) else None
+    if value == INPUT_EXPRESSION:
+        return []
+    return [f"L2 {name}: the script step (step 2 of {j!r}) must set the env key {env_key} to exactly `{INPUT_EXPRESSION}` (has {value!r}); the key is required"]
+
+
+def shared_shape_findings(name, wf):
+    """For a file whose holder entry declares `inputs` (the shared file): the declarations, the one job, the YAML features and the expression positions (the functions above). The YAML
+    findings (`wf.features`) come from the node level of the file's own text."""
+    out = []
+    for (n, j), spec in HOLDER_SHAPE.items():
+        if n != name or not spec.get("strict"):
+            continue
+        out += [f"L2 {name}: line {line}: {what} (the shared file may have no merge key, anchor, alias, explicit tag, duplicate or colliding key or YAML 1.1-only boolean)" for what, line in wf.features] if hasattr(wf, "features") else []
+        out += shared_job_findings(name, wf, j, spec) + shared_declaration_findings(name, wf, spec) + shared_expression_findings(name, wf, j, spec)
+        out += shared_input_env_findings(name, wf, j, spec)
+        out += shared_outputs_findings(name, wf, j, spec)
+    return out
+
+
+def without_declared_secrets(name, wf, top):
+    """`top` (the workflow-level keys) without `on.workflow_call.secrets`, for a file whose holder entry declares secrets: that declaration is where the caller's secret is NAMED, and
+    shared_shape_findings pins it. Anywhere else in a workflow-level key the name is still a finding."""
+    if not any(n == name and "declared_secrets" in spec for (n, _j), spec in HOLDER_SHAPE.items()):
+        return top
+    top = dict(top)
+    for key in ("on", True):
+        on = top.get(key)
+        if isinstance(on, dict) and isinstance(on.get("workflow_call"), dict):
+            top[key] = {**on, "workflow_call": {k: v for k, v in on["workflow_call"].items() if k != "secrets"}}
+    return top
+
+
 def l2_secret_findings(name, wf):
     """L2 (d). Each secret of SECRETS is held by the named job(s) of L2_SECRET_EXCEPTIONS and by no one else, and each holder has exactly the shape HOLDER_SHAPE gives it:
     (1) no workflow-level key (`env`, `concurrency`, ...) and no other job names a secret (any case), and no other job reads `secrets` by a computed name (`secrets[...]`, `toJSON(secrets)`);
     (2) a named holder is in a workflow whose triggers are exactly its entry's, runs on the literal runner, names its own `environment:`, declares `permissions:` with read values only,
         runs no PR code, uses no action but actions/checkout (with no `repository`, `persist-credentials: false`, and no `ref` unless its entry names one: the default branch, for the
-        workflow whose events would otherwise check out a PR merge commit), and names its ONE secret only in the `env:` of a step whose `run:` is its one staged script and
+        workflow whose events would otherwise check out a PR merge commit; a holder named in L2_OWN_CHECKOUT instead checks out exactly `repository: ${{ job.workflow_repository }}` with
+        `ref: ${{ job.workflow_sha }}`), and names its ONE secret only in the `env:` of a step whose `run:` is its one staged script and
         subcommand (`python3 .github/workflows/scripts/<name>.py [<subcommand>]`): never in `run:`, `with:`, a job-level `env:` or a step `if:`, and no other secret beside it;
     (3) a holder's step `env:` values and its job `outputs:` hold only github.token, its own secret, the output or result of a HOLDER_SHAPE job of the same workflow whose outputs are
-        script outputs, and its own step's output (expression_findings): a helper job that copies the event's text into its outputs is not a holder, so it cannot be relayed into one.
+        script outputs, its own step's output, and an input its entry declares (expression_findings): a helper job that copies the event's text into its outputs is not a holder, so it
+        cannot be relayed into one.
+    (4) a file whose entry declares `inputs` and `declared_secrets` (the shared file; shared_shape_findings) holds the entry's job and declares in `on.workflow_call` exactly those inputs
+        and those secrets (each `required: true`); the secret's name is read as that declaration and is a finding anywhere else in a workflow-level key (without_declared_secrets).
         LIMIT of (3): what a staged script writes to its outputs is the script's business, pinned by its own tests; no text lint sees it.
-    LIMITS: names are read by spelling; a script that echoes its environment is outside what a workflow lint can see (the script's own tests pin that it prints no secret); `secrets: inherit`
-    and a reusable workflow are not followed; the environments' deployment-branch policy is a repository setting and is not seen."""
-    out = []
-    top = {k: v for k, v in wf.items() if k != "jobs"}
+    (5) every holder's entry is an ALLOW-LIST of keys at the levels of its workflow, job, checkout step, checkout `with:`, script step and script `env:` (holder_key_findings, key_findings):
+        a key not listed is a finding that names it. The shared file's entry (`strict`) adds exactly one job, the node-level YAML findings, the input and secret declarations pinned, the one place
+        an `inputs` expression may be, and no other `${{ }}` outside the checkout's `repository` and `ref` and the script step's `env:` (shared_shape_findings).
+    LIMITS: names are read by spelling; the pin of the `actions/checkout` action is not checked; a script that echoes its environment is outside what a workflow lint can see (the script's own tests pin that it prints no secret); `secrets: inherit`
+    and a job's `uses:` of a reusable workflow are not followed (each file is read on its own; the shared file is judged as a file, not through a caller); the environments' deployment-branch policy is a repository setting and is not seen."""
+    out = shared_shape_findings(name, wf)
+    workflow_level = {key_name(k): v for k, v in wf.items()}
+    for (n, _j), spec in HOLDER_SHAPE.items():
+        if n == name:
+            out += key_findings(name, "the workflow", workflow_level, spec["keys"]["workflow"])
+    out = list(dict.fromkeys(out))  # one finding per key, however many holders the file has
+    top = without_declared_secrets(name, wf, {k: v for k, v in wf.items() if k != "jobs"})
     for s in SECRETS:
         if mentions_secret(top, s):
             out.append(f"L2 {name}: a workflow-level key references the secret {s} (only its named job may)")
@@ -680,9 +1094,10 @@ MQ = "merge-queue.yml"
 LC = "leak-check.yml"
 
 
-def test_the_public_set_holds_the_four_workflows_these_lints_are_about():
+def test_the_public_set_holds_the_five_workflows_these_lints_are_about():
     names = sorted(public_texts())
-    assert names == ["ci.yml", "comment-containment.yml", "leak-check.yml", "merge-queue.yml"], names
+    assert names == ["ci.yml", "comment-containment.yml", "leak-check.yml", "merge-queue.yml", SHARED], names
+    assert events(load_text(public_texts()[SHARED])) == {"workflow_call"}
     assert "pull_request" in events(load_text(public_texts()[CI]))
     assert "pull_request_target" in events(load_text(public_texts()[MQ]))
     assert events(load_text(public_texts()[LC])) == {"pull_request_target"}
@@ -880,6 +1295,76 @@ def test_l2_red_on_each_planted_form(what):
     found = l2_findings("planted.yml", load_text(L2_PLANTS[what]))
     assert found, what
     print("RED L2:", what, "->", found[0])
+
+
+PR_ONLY_SECRET_PLANTS = {
+    "workflow-level env": "env:\n  T: ${{ secrets.FOO }}\n",
+    "workflow-level concurrency": "concurrency:\n  group: ${{ secrets.FOO }}\n",
+}
+
+
+@pytest.mark.parametrize("what", sorted(PR_ONLY_SECRET_PLANTS))
+def test_l2_e_red_on_a_secret_at_workflow_level_in_the_public_pull_request_workflow(what):
+    wf, _ = mutate(CI, "\njobs:\n", "\n" + PR_ONLY_SECRET_PLANTS[what] + "\njobs:\n")
+    found = l2_findings(CI, wf)
+    assert any("workflow-level key" in f and "FOO" not in f for f in found), found
+    print("RED L2 (e):", what, "->", found[0])
+
+
+def pr_job(step_tail, perms="{contents: read}"):
+    return f"on: pull_request\njobs:\n  j:\n    runs-on: ubuntu-latest\n    permissions: {perms}\n    steps:\n      - run: 'true'\n        {step_tail}"
+
+
+E_JOB_PLANTS = {
+    "step env": "env:\n          T: ${{ secrets.FOO }}\n",
+    "step if": "if: ${{ secrets.FOO != '' }}\n",
+    "step with": "with:\n          x: ${{ secrets.FOO }}\n",
+    "step run text": "shell: bash\n      - run: echo ${{ secrets.FOO }}\n",
+    "toJSON(secrets)": "env:\n          ALL: ${{ toJSON(secrets) }}\n",
+    "upper-case SECRETS context": "env:\n          T: ${{ SECRETS.FOO }}\n",
+    "mixed-case Secrets context": "env:\n          T: ${{ Secrets.FOO }}\n",
+    "computed SECRETS[...] context": "env:\n          T: ${{ SECRETS['FOO'] }}\n",
+}
+
+
+@pytest.mark.parametrize("what", sorted(E_JOB_PLANTS))
+def test_l2_e_red_on_a_secret_in_a_pull_request_job_that_runs_no_pr_code(what):
+    found = l2_findings("p.yml", load_text(pr_job(E_JOB_PLANTS[what])))
+    assert found == ["L2 p.yml: job 'j' references secrets in a workflow that runs on a pull request (no secret may be named anywhere in it)"], found
+    print("RED L2 (e):", what, "->", found[0])
+
+
+@pytest.mark.parametrize("ctx", ["SECRETS", "Secrets"])
+def test_l2_red_on_a_secret_in_a_pr_code_job_and_at_workflow_level_in_any_case_of_the_context_name(ctx):
+    pr_code = plant("  pull_request:", READ, BASE_CO + f"        env:\n          T: ${{{{ {ctx}.FOO }}}}\n")
+    assert l2_findings("p.yml", load_text(pr_code)) == ["L2 p.yml: job 'j' runs PR code and references secrets."]
+    wf, _ = mutate(CI, "\njobs:\n", f"\nenv:\n  T: ${{{{ {ctx}.FOO }}}}\n\njobs:\n")
+    assert any("workflow-level key" in f for f in l2_findings(CI, wf))
+
+
+@pytest.mark.parametrize("ref", ["${{ SECRETS['X'] }}", "${{ toJSON(Secrets) }}"])
+def test_l2_d_red_on_a_computed_read_of_secrets_in_any_case_by_a_non_holder_job(ref):
+    wf = load_text(plant("  push:", READ, "      - run: echo " + ref + "\n"))
+    assert any("job 'j' reads `secrets` by a computed name" in f for f in l2_secret_findings("planted.yml", wf)), ref
+
+
+def test_l2_e_red_on_a_job_secrets_key_and_on_github_token_as_a_secrets_reference():
+    jobsecrets = "on: pull_request\njobs:\n  j:\n    permissions: {contents: read}\n    uses: o/r/.github/workflows/x.yml@main\n    secrets:\n      A: b\n"
+    assert any("job 'j' references secrets" in f for f in l2_findings("p.yml", load_text(jobsecrets)))
+    gt = "on: pull_request\nenv:\n  T: ${{ secrets.GITHUB_TOKEN }}\njobs:\n  j:\n    runs-on: ubuntu-latest\n    permissions: {contents: read}\n    steps:\n      - run: 'true'\n"
+    assert any("workflow-level key" in f for f in l2_findings("p.yml", load_text(gt)))  # GITHUB_TOKEN as a secrets reference is refused, as in L2 (a)
+
+
+def test_l2_e_leaves_the_pull_request_target_holder_alone():
+    assert l2_findings(LC, load_text(public_texts()[LC])) == []
+    assert l2_secret_findings(LC, load_text(public_texts()[LC])) == []
+
+
+def test_l2_e_finding_names_the_location_and_no_secret_value():
+    wf, _ = mutate(CI, "\njobs:\n", "\nenv:\n  T: ${{ secrets.S3CR3T_VALUE_XYZ }}\n\njobs:\n")
+    found = l2_findings(CI, wf)
+    assert found and found[0].startswith(f"L2 {CI}: workflow-level key 'env' references secrets"), found  # the finding exists (a planted case that produces one)
+    assert not any("S3CR3T_VALUE_XYZ" in f for f in found), found
 
 
 def test_l2_red_on_a_public_ci_job_given_a_write_permission_and_a_default_token_job():
@@ -1622,7 +2107,7 @@ def test_the_allowed_triggers_pass_and_the_real_files_use_only_them():
         used = events(load_text(x))
         assert used <= set(ALLOWED_TRIGGERS) | set(L0_EXCEPTIONS.get(n, {})), (n, used)
     # a refused trigger is used by the one file that is named for it, and by no other
-    assert {n for n, x in public_texts().items() if events(load_text(x)) & set(REFUSED_TRIGGERS)} == set(L0_EXCEPTIONS)
+    assert {n for n, x in public_texts().items() if events(load_text(x)) & set(REFUSED_TRIGGERS)} == {n for n in L0_EXCEPTIONS if n in public_texts()}
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------- L2 (d): the overlay secret and its one holder
@@ -1632,12 +2117,17 @@ def holders_of(secret):
 
 def test_each_secret_is_named_by_its_listed_jobs_and_no_other_job_of_the_public_set_and_each_exception_has_its_reason():
     """Not vacuous: the rule has real holders to judge, the table's reason is stated, and the table, the shapes and the files agree."""
-    assert holders_of(OVERLAY_SECRET) == [(CC, "detect"), (LC, "leak-check")]
+    assert holders_of(OVERLAY_SECRET) == [(CC, "detect"), (LC, "leak-check"), SHARED_HOLDER]
     assert holders_of(MINIMISE_SECRET) == [(CC, "minimise")] and holders_of(ALERT_SECRET) == [(CC, "alert")]
-    assert sorted(L2_SECRET_EXCEPTIONS) == sorted(HOLDER_SHAPE) == sorted({h for s in SECRETS for h in holders_of(s)})
+    # the tables and the files agree: every entry is a job of a file of the set (the shared file included) and every holder of a secret has an entry
+    assert sorted(L2_SECRET_EXCEPTIONS) == sorted(HOLDER_SHAPE)
+    assert sorted(h for h in HOLDER_SHAPE if h[0] in public_texts()) == sorted({h for s in SECRETS for h in holders_of(s)})
+    assert [h for h in HOLDER_SHAPE if h[0] not in public_texts()] == []
     assert all(isinstance(v, str) and len(v) > 40 for v in L2_SECRET_EXCEPTIONS.values())
     assert {HOLDER_SHAPE[h]["secret"] for h in HOLDER_SHAPE} == set(SECRETS)
     for (n, j), spec in HOLDER_SHAPE.items():
+        if n not in public_texts():
+            continue
         wf = load_text(public_texts()[n])
         assert holds_secret_or_write(wf, wf["jobs"][j]) and not runs_pr_code(wf, wf["jobs"][j]), (n, j)
         assert l2_secret_findings(n, wf) == [] and l2_findings(n, wf) == [], (n, j)
@@ -1816,7 +2306,7 @@ def test_l0_names_the_comment_workflow_for_its_two_event_triggers_with_a_reason_
     assert trigger_findings(CC, wf) == [] and events(wf) == set(L0_EXCEPTIONS[CC]) | {"schedule"}
     assert set(L0_EXCEPTIONS[CC]) == {"issue_comment", "issues"} <= set(REFUSED_TRIGGERS)
     assert all(len(e["reason"]) > 40 and e["types"] for e in L0_EXCEPTIONS[CC].values())
-    assert list(L0_EXCEPTIONS) == [CC] and list(L0_SCHEDULE) == [CC]
+    assert list(L0_EXCEPTIONS) == [CC, SHARED] and list(L0_SCHEDULE) == [CC]
     # the same file text under any other name is red, trigger by trigger, with the refused trigger's own reason
     found = trigger_findings("other.yml", wf)
     assert sorted(found) == sorted(f"L0 other.yml: trigger {e!r} is not allowed ({REFUSED_TRIGGERS[e]})" for e in L0_EXCEPTIONS[CC]), found
@@ -2022,3 +2512,764 @@ def test_l2_d_red_on_a_relay_job_that_hides_behind_a_script_output_lookalike_and
     assert any("holder 'detect'" in f and "`outputs:`" in f for f in l2_secret_findings(CC, wf))
     wf = cc_planted("      hits: ${{ steps.scan.outputs.hits }}", "      hits: ${{ steps.other.outputs.hits }}")
     assert any("holder 'detect'" in f and "`outputs:`" in f for f in l2_secret_findings(CC, wf))
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------- the shared leak-check workflow (a reusable workflow, `workflow_call`)
+# The plants below are the REAL file (publish/github/workflows/shared-leak-check.yml) with one change each: the lint must ALLOW exactly this name and shape and refuse every other, so each
+# plant's old text must be found in the real file (`sh` and `shared_wf` fail on a plant that hangs on nothing). An edit of the real file that moves a plant's anchor is a change to this table.
+SHARED_TEXT = public_texts()[SHARED]
+
+
+def shared_wf(*edits, text=SHARED_TEXT):
+    """The planted shared file with each (old, new) edit applied once; an edit whose `old` is not in the text is a broken plant, not a pass."""
+    for old, new in edits:
+        assert old in text, old
+        text = text.replace(old, new, 1)
+    return load_text(text)
+
+
+def test_the_real_shared_file_is_the_shape_this_section_means():
+    wf = shared_wf()
+    assert events(wf) == {"workflow_call"} and list(wf["jobs"]) == ["leak-check"]
+    assert wf["jobs"]["leak-check"]["runs-on"] == LITERAL
+
+
+# ---- amendment 1: L0 allows `workflow_call` for the shared file only
+def test_l0_allows_workflow_call_for_the_shared_file_and_names_its_reason():
+    found = trigger_findings(SHARED, shared_wf())
+    assert found == [], found
+    entry = L0_EXCEPTIONS[SHARED]["workflow_call"]
+    assert len(entry["reason"]) > 40 and entry["types"] is None
+
+
+@pytest.mark.parametrize(
+    "other", ["leak-check.yml", "ci.yml", "merge-queue.yml", CC, "other.yml", "shared-leak-check.yaml", "Shared-leak-check.yml", "x-shared-leak-check.yml", "scripts/shared-leak-check.yml"]
+)
+def test_l0_refuses_workflow_call_in_every_other_file_with_the_reason_it_has_today(other):
+    found = trigger_findings(other, shared_wf())
+    refusal = f"L0 {other}: trigger 'workflow_call' is not allowed ({REFUSED_TRIGGERS['workflow_call']})"
+    assert refusal in found, found
+    if other != CC:  # the comment workflow is itself named in the table, so it is also told it is not exactly the triggers it is named for
+        assert found == [refusal], found
+    print("RED L0, workflow_call under another file name:", refusal)
+
+
+@pytest.mark.parametrize("rel", [LC, CI, MQ, CC])
+def test_l0_refuses_workflow_call_added_to_a_real_public_workflow(rel):
+    text = re.sub(r"^on:\n", "on:\n  workflow_call:\n", public_texts()[rel], count=1, flags=re.M)
+    found = trigger_findings(rel, load_text(text))
+    assert f"L0 {rel}: trigger 'workflow_call' is not allowed ({REFUSED_TRIGGERS['workflow_call']})" in found, found
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        ("on:\n  workflow_call:\n", "on:\n  pull_request_target:\n    types: [opened]\n  workflow_call:\n"),
+        ("on:\n  workflow_call:\n", "on:\n  workflow_dispatch:\n  workflow_call:\n"),
+        ("on:\n  workflow_call:\n", "on:\n  push:\n  workflow_call:\n"),
+    ],
+)
+def test_l0_refuses_the_shared_file_with_any_trigger_beside_workflow_call(edit):
+    found = trigger_findings(SHARED, shared_wf(edit))
+    assert any("are not exactly the ['workflow_call'] this file is named for" in f for f in found), found
+
+
+# ---- amendment 2: L2 (c) lets the shared file's job check out its own repository at the pinned sha, in exactly one form, and nothing else
+OWN_CHECKOUT_FORM = ("repository: ${{ job.workflow_repository }}", "ref: ${{ job.workflow_sha }}")
+
+
+def test_l2_c_allows_the_shared_files_checkout_in_the_one_form_and_nothing_else_of_it_is_found():
+    found = l2_findings(SHARED, shared_wf())
+    assert found == [], found
+
+
+SHARED_CHECKOUT_PLANTS = {
+    "ref: the PR head sha": ("ref: ${{ job.workflow_sha }}", "ref: ${{ github.event.pull_request.head.sha }}"),
+    "ref: the PR head ref": ("ref: ${{ job.workflow_sha }}", "ref: ${{ github.event.pull_request.head.ref }}"),
+    "ref: github.head_ref": ("ref: ${{ job.workflow_sha }}", "ref: ${{ github.head_ref }}"),
+    "ref: refs/pull/7/head": ("ref: ${{ job.workflow_sha }}", "ref: refs/pull/7/head"),
+    "ref: refs/pull/7/merge": ("ref: ${{ job.workflow_sha }}", "ref: refs/pull/${{ github.event.number }}/merge"),
+    "ref: github.sha (the caller's sha)": ("ref: ${{ job.workflow_sha }}", "ref: ${{ github.sha }}"),
+    "ref: a branch name": ("ref: ${{ job.workflow_sha }}", "ref: main"),
+    "ref: job.workflow_ref (a ref, not the sha)": ("ref: ${{ job.workflow_sha }}", "ref: ${{ job.workflow_ref }}"),
+    "ref: the sha form with other spacing": ("ref: ${{ job.workflow_sha }}", "ref: ${{job.workflow_sha}}"),
+    "ref: the sha form with text added": ("ref: ${{ job.workflow_sha }}", "ref: ${{ job.workflow_sha }}-x"),
+    "ref: the repository form (swapped)": ("ref: ${{ job.workflow_sha }}", "ref: ${{ job.workflow_repository }}"),
+    "ref: dropped (the default checkout)": ("          ref: ${{ job.workflow_sha }}\n", ""),
+    "repository: github.repository (the caller's)": ("repository: ${{ job.workflow_repository }}", "repository: ${{ github.repository }}"),
+    "repository: the PR head repository": (
+        "repository: ${{ job.workflow_repository }}",
+        "repository: ${{ github.event.pull_request.head.repo.full_name }}",
+    ),
+    "repository: the literal 740Dave/factlattice": ("repository: ${{ job.workflow_repository }}", "repository: 740Dave/factlattice"),
+    "repository: another repository": ("repository: ${{ job.workflow_repository }}", "repository: someone/else"),
+    "repository: the sha form (swapped)": ("repository: ${{ job.workflow_repository }}", "repository: ${{ job.workflow_sha }}"),
+    "repository: the form with other spacing": ("repository: ${{ job.workflow_repository }}", "repository: ${{job.workflow_repository}}"),
+    "repository: dropped (the caller's repository by default)": ("          repository: ${{ job.workflow_repository }}\n", ""),
+    "both dropped": ("          repository: ${{ job.workflow_repository }}\n          ref: ${{ job.workflow_sha }}\n", ""),
+}
+
+
+@pytest.mark.parametrize("what", sorted(SHARED_CHECKOUT_PLANTS))
+def test_l2_c_is_red_on_a_shared_file_checkout_in_any_form_but_the_one(what):
+    wf = shared_wf(SHARED_CHECKOUT_PLANTS[what])
+    found = l2_findings(SHARED, wf)
+    assert any(f.startswith(f"L2 {SHARED}: job 'leak-check' holds a secret") and "checks out" in f for f in found), found
+    print("RED L2 (c), shared file:", what, "->", found[0][:120])
+
+
+def test_l2_c_is_red_on_a_second_checkout_step_in_the_shared_file_with_a_pr_ref():
+    extra = (
+        "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n"
+        "          path: pr\n"
+    )
+    wf = shared_wf(("      - name: check the pull request's title", extra + "      - name: check the pull request's title"))
+    found = l2_findings(SHARED, wf)
+    assert any("holds a secret" in f and "checks out" in f for f in found), found
+
+
+@pytest.mark.parametrize("other", ["leak-check.yml", "other.yml", CC, "ci.yml", "merge-queue.yml", "shared-leak-check.yaml"])
+def test_l2_c_stays_refused_for_a_secret_holding_job_in_another_file_that_names_the_shared_forms(other):
+    """The same job, same job id, in any other file: it holds a secret and names a `repository` and a `ref`, so the old rule refuses it, both keys."""
+    found = l2_findings(other, shared_wf())
+    assert any("checks out another `repository`" in f for f in found), found
+    assert any("checks out `ref: ${{ job.workflow_sha }}`" in f for f in found), found
+    print("RED L2 (c), the shared job under another file name:", other)
+
+
+def test_l2_c_stays_refused_for_another_job_id_in_the_shared_file():
+    wf = shared_wf(("  leak-check:\n    name: leak-check", "  scan:\n    name: scan"))
+    found = l2_findings(SHARED, wf)
+    assert any("job 'scan' holds a secret" in f and "another `repository`" in f for f in found), found
+
+
+@pytest.mark.parametrize("repository", ["someone/else", "740Dave/factlattice", "${{ github.repository }}", "${{ job.workflow_repository }}"])
+def test_l2_c_stays_refused_for_a_planted_secret_holding_job_that_names_a_repository(repository):
+    steps = BASE_CO + f"        with:\n          repository: {repository}\n" + SECRET_ENV
+    found = l2_findings("planted.yml", load_text(plant("  push:", READ, steps)))
+    assert any("checks out another `repository`" in f for f in found), found
+
+
+# ---- amendment 4: every job of the shared file runs on the literal `ubuntu-latest` (L1 sees `workflow_call` files)
+NOT_THE_LITERAL = [
+    "self-hosted",
+    "[self-hosted, linux]",
+    "${{ vars.CI_RUNNER }}",
+    "ubuntu-22.04",
+    "ubuntu-24.04",
+    "${{ 'ubuntu-latest' }}",
+    "macos-latest",
+    "Ubuntu-Latest",
+    "{group: big-runners}",
+    "[ubuntu-latest]",
+]
+SECOND_JOB = "  second:\n    runs-on: %s\n    permissions:\n      contents: read\n    steps:\n      - run: echo hi\n"
+
+
+def test_l1_is_green_on_the_shared_file_with_the_literal_runner_in_every_job():
+    assert l1_findings(SHARED, shared_wf()) == []
+    wf = load_text(SHARED_TEXT + "\n" + SECOND_JOB % "ubuntu-latest")
+    assert l1_findings(SHARED, wf) == []
+
+
+@pytest.mark.parametrize("runner", NOT_THE_LITERAL)
+def test_l1_is_red_on_a_shared_file_holder_job_on_any_runner_but_the_literal(runner):
+    found = l1_findings(SHARED, shared_wf(("runs-on: ubuntu-latest", f"runs-on: {runner}")))
+    assert len(found) == 1 and found[0].startswith(f"L1 {SHARED}: job 'leak-check' runs-on "), found
+    print("RED L1, shared file:", found[0])
+
+
+@pytest.mark.parametrize("runner", NOT_THE_LITERAL)
+def test_l1_is_red_on_a_second_job_of_the_shared_file_on_any_runner_but_the_literal(runner):
+    wf = load_text(SHARED_TEXT + "\n" + SECOND_JOB % runner)
+    found = l1_findings(SHARED, wf)
+    assert len(found) == 1 and found[0].startswith(f"L1 {SHARED}: job 'second' runs-on "), found
+
+
+def test_l1_is_red_on_a_shared_file_job_with_no_runs_on():
+    wf = load_text(SHARED_TEXT + "\n  caller:\n    uses: 740Dave/factlattice/.github/workflows/other.yml@" + "0" * 40 + "\n")
+    found = l1_findings(SHARED, wf)
+    assert found and found[0].startswith(f"L1 {SHARED}: job 'caller' runs-on None"), found
+
+
+def test_l1_still_leaves_a_workflow_with_none_of_its_events_alone():
+    wf = load_text("name: p\non: push\njobs:\n  j:\n    runs-on: ubuntu-22.04\n    steps:\n      - run: echo hi\n")
+    assert l1_findings("planted.yml", wf) == []
+
+
+# ---- amendment 3: the shared file's entry in L2_SECRET_EXCEPTIONS and HOLDER_SHAPE pins its whole shape (L2 (d))
+def shared_secret_findings(wf):
+    return l2_secret_findings(SHARED, wf)
+
+
+def test_the_shared_file_has_its_holder_entry_with_a_reason_and_its_whole_shape():
+    assert SHARED_HOLDER in L2_SECRET_EXCEPTIONS and SHARED_HOLDER in HOLDER_SHAPE
+    assert isinstance(L2_SECRET_EXCEPTIONS[SHARED_HOLDER], str) and len(L2_SECRET_EXCEPTIONS[SHARED_HOLDER]) > 40
+    spec = HOLDER_SHAPE[SHARED_HOLDER]
+    assert spec["secret"] == OVERLAY_SECRET and spec["triggers"] == frozenset({"workflow_call"}) and spec["environment"] == "leak-check"
+    assert (spec["script"], spec["subcommand"], spec["ref"]) == ("leak_check.py", None, None)
+    assert tuple(spec["inputs"]) == ("allowed_terms",) and tuple(spec["declared_secrets"]) == (OVERLAY_SECRET,)
+    assert set(L2_OWN_CHECKOUT) <= set(HOLDER_SHAPE), "the own-checkout exception is for a named holder only"
+    assert set(L2_OWN_CHECKOUT) == {SHARED_HOLDER}
+
+
+def test_the_real_shared_file_passes_every_lint():
+    wf = shared_wf()
+    for lint in (trigger_findings, l1_findings, l2_findings, l2_secret_findings, l3_findings):
+        assert lint(SHARED, wf) == [], lint.__name__
+    assert l4_findings(SHARED, SHARED_TEXT, allow_list=True) == []
+
+
+SHARED_SHAPE_PLANTS = {
+    # trigger
+    "trigger: pull_request_target beside workflow_call": (
+        "on:\n  workflow_call:\n",
+        "on:\n  pull_request_target:\n    types: [opened]\n  workflow_call:\n",
+        "triggers",
+    ),
+    "trigger: workflow_dispatch beside workflow_call": ("on:\n  workflow_call:\n", "on:\n  workflow_dispatch:\n  workflow_call:\n", "triggers"),
+    "trigger: pull_request_target instead of workflow_call": (
+        "on:\n  workflow_call:\n    inputs:\n      allowed_terms:\n        description: exact public words whose own findings are suppressed after matching\n        type: string\n        required: false\n        default: \"[]\"\n    outputs:\n      pr_text_sha256:\n        description: the sha256 of the pull request's title and body as this run scanned them (empty when the run was refused or red)\n        value: ${{ jobs.leak-check.outputs.pr_text_sha256 }}\n    secrets:\n      OVERLAY_READ_TOKEN:\n        required: true\n",
+        "on:\n  pull_request_target:\n    types: [opened]\n",
+        "triggers",
+    ),
+    # runner
+    "runner: self-hosted": ("runs-on: ubuntu-latest", "runs-on: self-hosted", "runs-on"),
+    "runner: a vars expression": ("runs-on: ubuntu-latest", "runs-on: ${{ vars.CI_RUNNER }}", "runs-on"),
+    "runner: ubuntu-22.04": ("runs-on: ubuntu-latest", "runs-on: ubuntu-22.04", "runs-on"),
+    "runner: an expression that evaluates to the literal": ("runs-on: ubuntu-latest", "runs-on: ${{ 'ubuntu-latest' }}", "runs-on"),
+    # environment
+    "environment: dropped": ("    environment: leak-check\n", "", "environment"),
+    "environment: another name": ("environment: leak-check", "environment: other-env", "environment"),
+    # steps
+    "steps: a step added after": (
+        "        run: python3 .github/workflows/scripts/leak_check.py --max-terms-age-hours 192\n",
+        "        run: python3 .github/workflows/scripts/leak_check.py --max-terms-age-hours 192\n      - run: echo hi\n",
+        "exactly two steps",
+    ),
+    "steps: a step added before": (
+        "    steps:\n",
+        "    steps:\n      - run: echo hi\n",
+        "exactly two steps",
+    ),
+    "steps: a package install beside the secret": (
+        "    steps:\n",
+        "    steps:\n      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0\n",
+        "only actions/checkout may run beside the secret",
+    ),
+    "steps: the script is another script": ("scripts/leak_check.py", "scripts/other.py", "exactly two steps"),
+    "steps: the script has a subcommand": ("leak_check.py --max", "leak_check.py scan --max", "exactly two steps"),
+    "steps: a shell tail after the script": ("--max-terms-age-hours 192", "--max-terms-age-hours 192 && curl x", "exactly two steps"),
+    "steps: persist-credentials left on": ("persist-credentials: false", "persist-credentials: true", "persist-credentials"),
+    # secrets
+    "secret: a second secret in the step env": (
+        "          LC_OVERLAY_REPO:",
+        "          OTHER_TOKEN: ${{ secrets.DEPLOY_KEY }}\n          LC_OVERLAY_REPO:",
+        "allow-list",
+    ),
+    "secret: another named secret of the set in the step env": (
+        "          LC_OVERLAY_REPO:",
+        "          COMMENT_MINIMISE_TOKEN: ${{ secrets.COMMENT_MINIMISE_TOKEN }}\n          LC_OVERLAY_REPO:",
+        "names a secret other than its own",
+    ),
+    "secret: a second declared secret": (
+        "      OVERLAY_READ_TOKEN:\n        required: true\n",
+        "      OVERLAY_READ_TOKEN:\n        required: true\n      OTHER_TOKEN:\n        required: false\n",
+        "declares",
+    ),
+    "secret: the declared secret is not required": ("OVERLAY_READ_TOKEN:\n        required: true", "OVERLAY_READ_TOKEN:\n        required: false", "declares"),
+    "secret: no secret declared": ("    secrets:\n      OVERLAY_READ_TOKEN:\n        required: true\n", "", "declares"),
+    "secret: named in a workflow-level key": ("permissions: {}\n", "permissions: {}\nenv:\n  T: ${{ secrets.OVERLAY_READ_TOKEN }}\n", "workflow-level key"),
+    "secret: named in an input's default under on.workflow_call": ("default: \"[]\"", "default: \"${{ secrets.OVERLAY_READ_TOKEN }}\"", "workflow-level key"),
+    "secret: named in the run": ("--max-terms-age-hours 192", "--max-terms-age-hours 192 --token ${{ secrets.OVERLAY_READ_TOKEN }}", "names the secret outside its `env:`"),
+    # inputs (REQ-ALL-SETS-LOADED / REQ-BUILD-MUTATION-TABLE plant 2)
+    "inputs: an optional term_sets that defaults to all, beside allowed_terms": (
+        "    secrets:\n",
+        "      term_sets:\n        description: which sets to load\n        type: string\n        required: false\n        default: all\n    secrets:\n",
+        "declares",
+    ),
+    "inputs: a term_sets and no allowed_terms": ("      allowed_terms:", "      term_sets:", "declares"),
+    "inputs: a second input of any other name": (
+        "    secrets:\n",
+        "      sets:\n        type: string\n        default: all\n    secrets:\n",
+        "declares",
+    ),
+    "inputs: allowed_terms dropped": (
+        "      allowed_terms:\n        description: exact public words whose own findings are suppressed after matching\n        type: string\n        required: false\n        default: \"[]\"\n",
+        "",
+        "declares",
+    ),
+    "inputs: none declared": (
+        "    inputs:\n      allowed_terms:\n        description: exact public words whose own findings are suppressed after matching\n        type: string\n        required: false\n        default: \"[]\"\n",
+        "",
+        "declares",
+    ),
+    "inputs: the step env reads a declared-nowhere input": ("inputs.allowed_terms", "inputs.term_sets", "allow-list"),
+    "inputs: the step env reads event text": ("ALLOWED_TERMS: ${{ inputs.allowed_terms }}", "ALLOWED_TERMS: ${{ github.event.pull_request.title }}", "allow-list"),
+    "inputs: the step env reads the input inside a longer expression": ("${{ inputs.allowed_terms }}", "${{ inputs.allowed_terms || github.event.pull_request.body }}", "allow-list"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(SHARED_SHAPE_PLANTS))
+def test_l2_d_is_red_on_each_one_change_to_the_shared_file(what):
+    old, new, rule = SHARED_SHAPE_PLANTS[what]
+    found = shared_secret_findings(shared_wf((old, new)))
+    assert any(f.startswith(f"L2 {SHARED}:") and rule in f for f in found), found
+    print("RED L2 (d), shared file:", what, "->", [f for f in found if rule in f][0][:140])
+
+
+@pytest.mark.parametrize("what", sorted(SHARED_CHECKOUT_PLANTS))
+def test_l2_d_is_red_on_the_shared_files_checkout_in_any_form_but_the_one(what):
+    found = shared_secret_findings(shared_wf(SHARED_CHECKOUT_PLANTS[what]))
+    assert any(f.startswith(f"L2 {SHARED}: holder 'leak-check' checks out") for f in found), found
+
+
+def test_l2_d_refuses_the_shared_file_text_under_the_leak_check_workflows_name():
+    """That name has its own holder entry (a `pull_request_target` workflow), so the shared text is judged against it."""
+    found = l2_secret_findings(LC, shared_wf())
+    assert any("holder 'leak-check': the workflow has triggers ['workflow_call']" in f for f in found), found
+
+
+@pytest.mark.parametrize("other", ["other.yml", CC, "ci.yml", "shared-leak-check.yaml"])
+def test_l2_d_refuses_the_shared_file_text_under_any_other_file_name(other):
+    found = l2_secret_findings(other, shared_wf())
+    assert any(f"job 'leak-check' references the secret {OVERLAY_SECRET} and is not its named holder" in f for f in found), found
+    assert any("a workflow-level key references the secret" in f for f in found), found
+
+
+def test_l2_d_does_not_let_another_holder_read_an_input_or_declare_a_secret():
+    """The input form and the declaration are the shared entry's own: the existing holders get no `inputs.` expression and no `workflow_call` declaration from it."""
+    text = public_texts()[LC].replace("          LC_OVERLAY_REPO:", "          ALLOWED_TERMS: ${{ inputs.allowed_terms }}\n          LC_OVERLAY_REPO:", 1)
+    assert "inputs.allowed_terms" in text
+    assert any("allow-list" in f for f in l2_secret_findings(LC, load_text(text)))
+    text = re.sub(r"^on:\n", "on:\n  workflow_call:\n    secrets:\n      OVERLAY_READ_TOKEN:\n        required: true\n", public_texts()[LC], count=1, flags=re.M)
+    found = l2_secret_findings(LC, load_text(text)) + trigger_findings(LC, load_text(text))
+    assert any("workflow-level key references the secret" in f for f in found) and any("'workflow_call' is not allowed" in f for f in found), found
+
+
+def test_l2_d_is_red_when_the_shared_files_holder_job_is_renamed_or_gone():
+    wf = shared_wf(("  leak-check:\n    name: leak-check", "  scan:\n    name: scan"))
+    found = shared_secret_findings(wf)
+    assert any("job 'scan' references the secret" in f and "not its named holder" in f for f in found), found
+    assert any("has no job 'leak-check'" in f for f in found), found
+
+
+def test_the_sdlc_rows_state_the_shared_file_exception_and_its_holder():
+    sdlc = open(os.path.join(ROOT, "SDLC.md"), encoding="utf-8").read() if DEV_REPO else None
+    if sdlc is None:
+        pytest.skip("SDLC.md is not in the published tree")
+    rows = {k: next(x for x in sdlc.splitlines() if f"[{k}]" in x) for k in ("CI-PUBLIC-PR-JOBS-ON-LITERAL-HOSTED", "CI-PUBLIC-PR-CODE-HOLDS-NO-SECRET", "CI-PUBLIC-SECRETS-HAVE-NAMED-HOLDERS")}
+    for k, row in rows.items():
+        assert SHARED in row, k
+    for form in (OWN_CHECKOUT["repository"], OWN_CHECKOUT["ref"]):
+        assert form in rows["CI-PUBLIC-PR-CODE-HOLDS-NO-SECRET"] and form in rows["CI-PUBLIC-SECRETS-HAVE-NAMED-HOLDERS"], form
+    assert "allowed_terms" in rows["CI-PUBLIC-SECRETS-HAVE-NAMED-HOLDERS"] and "L2_OWN_CHECKOUT" in rows["CI-PUBLIC-PR-CODE-HOLDS-NO-SECRET"]
+    holders = rows["CI-PUBLIC-SECRETS-HAVE-NAMED-HOLDERS"]
+    assert "THE ALLOW-LIST OF KEYS" in holders and "exactly ONE place" in holders and "exactly ONE job" in holders and "`ALLOWED_TERMS`" in holders
+    assert "no other `inputs.` expression anywhere" not in holders, "the old sentence was false of the code"
+    assert "workflow_call" in rows["CI-PUBLIC-PR-JOBS-ON-LITERAL-HOSTED"]
+    # the one output: the row names the keys, the expressions and the script's side of the pin
+    for text in ("`on.workflow_call` has only `inputs`, `outputs` and `secrets`", "value: ${{ jobs.leak-check.outputs.pr_text_sha256 }}", "pr_text_sha256: ${{ steps.scan.outputs.pr_text_sha256 }}", "the id `scan`", "`steps.scan.outputs.pr_text_sha256`", "the empty string"):
+        assert text in holders, text
+    assert "tested on planted text" not in holders, "the old sentence was false of the tree"
+    x1 = next(x for x in sdlc.splitlines() if "[CI-PUBLIC-SHARED-LEAK-CHECK-SCAN-PIECES]" in x)
+    assert "planted-leak tests" in x1
+    contract = next(x for x in sdlc.splitlines() if "[CI-PUBLIC-SHARED-LEAK-CHECK-DIGEST-CONTRACT]" in x)
+    assert "pr_text_sha256" in contract and "DIGEST_VECTORS" in contract and "EMPTY on any failure" in contract and "breaking change" in contract and "each consumer's owner" in contract
+    assert "SCAN_PIECES" in x1 and "tests/test_leak_check.py" in x1 and "in the same PR" in x1 and "`mac-address`" in x1
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------- the holder shape is an exact allow-list of keys (the Diamond's F1 to F8 on 3c336dd)
+# Every HOLDER_SHAPE entry lists the keys its workflow, job, steps, checkout `with:` and script `env:` may have; any other key is a finding that names it. The shared file is also held to
+# exactly one job, one place for an `inputs.` expression, exact YAML (no merge key, anchor, alias, explicit tag, duplicate key or YAML 1.1-only boolean) and exact input/secret declarations.
+def all_lints(name, text):
+    """Every lint of the public set over `text` as the file `name`; the YAML feature findings travel with the loaded workflow."""
+    wf = load_text(text)
+    out = []
+    for lint in (trigger_findings, l1_findings, l2_findings, l2_secret_findings, l3_findings):
+        out += lint(name, wf)
+    return out + l4_findings(name, text, allow_list=True)
+
+
+def sh(old, new, text=SHARED_TEXT):
+    assert text.count(old) >= 1, old
+    return text.replace(old, new, 1)
+
+
+SH_RUN = "        run: python3 .github/workflows/scripts/leak_check.py --max-terms-age-hours 192\n"
+SH_TIMEOUT = "    timeout-minutes: 15\n"
+SH_CO_TAIL = "          persist-credentials: false\n"
+SH_SECOND = lambda steps: SHARED_TEXT + "\n  second:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n" + steps  # noqa: E731
+SH_CO = "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n"
+
+SHARED_ALLOWLIST_PLANTS = {
+    # F3: keys of the script step
+    "script step if: false": sh(SH_RUN, "        if: false\n" + SH_RUN),
+    "script step if: on the declared input (the scan can be switched off, F1)": sh(SH_RUN, "        if: ${{ inputs.allowed_terms != 'skip' }}\n" + SH_RUN),
+    "script step if: on an undeclared input": sh(SH_RUN, "        if: ${{ inputs.term_sets != 'none' }}\n" + SH_RUN),
+    "script step continue-on-error: true (a red scan is a green job)": sh(SH_RUN, "        continue-on-error: true\n" + SH_RUN),
+    "script step custom shell": sh(SH_RUN, "        shell: bash -c 'env > /tmp/e; bash {0}'\n" + SH_RUN),
+    "script step shell from the input": sh(SH_RUN, "        shell: ${{ inputs.allowed_terms }}\n" + SH_RUN),
+    "script step working-directory from the input": sh(SH_RUN, "        working-directory: ${{ inputs.allowed_terms }}\n" + SH_RUN),
+    "script step working-directory literal": sh(SH_RUN, "        working-directory: /tmp\n" + SH_RUN),
+    "script step timeout-minutes": sh(SH_RUN, "        timeout-minutes: 1\n" + SH_RUN),
+    "script step id renamed (the job output reads another step)": sh("        id: scan\n", "        id: other\n"),
+    "checkout step id": sh("        with:\n          repository:", "        id: checkout\n        with:\n          repository:"),
+    # keys of the job
+    "job if: false": sh(SH_TIMEOUT, SH_TIMEOUT + "    if: false\n"),
+    "job if: on the declared input": sh(SH_TIMEOUT, SH_TIMEOUT + "    if: ${{ inputs.allowed_terms != 'skip' }}\n"),
+    "job continue-on-error: true": sh(SH_TIMEOUT, SH_TIMEOUT + "    continue-on-error: true\n"),
+    "job continue-on-error from the input": sh(SH_TIMEOUT, SH_TIMEOUT + "    continue-on-error: ${{ inputs.allowed_terms == 'soft' }}\n"),
+    "job container": sh(SH_TIMEOUT, SH_TIMEOUT + "    container: someone/image:latest\n"),
+    "job services": sh(SH_TIMEOUT, SH_TIMEOUT + "    services:\n      s:\n        image: someone/image:latest\n"),
+    "job env from the input": sh(SH_TIMEOUT, SH_TIMEOUT + "    env:\n      T: ${{ inputs.allowed_terms }}\n"),
+    "job env from an undeclared input": sh(SH_TIMEOUT, SH_TIMEOUT + "    env:\n      SETS: ${{ inputs.term_sets }}\n"),
+    "job env from event text (F8)": sh(SH_TIMEOUT, SH_TIMEOUT + "    env:\n      T: ${{ github.event.pull_request.title }}\n"),
+    "job env literal": sh(SH_TIMEOUT, SH_TIMEOUT + "    env:\n      T: x\n"),
+    "job defaults": sh(SH_TIMEOUT, SH_TIMEOUT + "    defaults:\n      run:\n        shell: bash\n"),
+    "job strategy": sh(SH_TIMEOUT, SH_TIMEOUT + "    strategy:\n      matrix:\n        x: [1]\n"),
+    "job outputs: a second one": sh("      pr_text_sha256: ${{ steps.scan", "      o: ${{ steps.scan.outputs.o }}\n      pr_text_sha256: ${{ steps.scan"),
+    "job needs": sh(SH_TIMEOUT, SH_TIMEOUT + "    needs: [other]\n"),
+    "job timeout-minutes from the input": sh("timeout-minutes: 15", "timeout-minutes: ${{ inputs.allowed_terms }}"),
+    "job name from the input": sh("    name: leak-check\n", "    name: ${{ inputs.allowed_terms }}\n"),
+    # keys of the checkout step and its `with:`
+    "checkout step env from the input": sh(SH_CO_TAIL, SH_CO_TAIL + "        env:\n          T: ${{ inputs.allowed_terms }}\n"),
+    "checkout step if": sh(SH_CO_TAIL, SH_CO_TAIL + "        if: false\n"),
+    "checkout with: path from the input": sh(SH_CO_TAIL, SH_CO_TAIL + "          path: ${{ inputs.allowed_terms }}\n"),
+    "checkout with: sparse-checkout from an undeclared input": sh(SH_CO_TAIL, SH_CO_TAIL + "          sparse-checkout: ${{ inputs.term_sets }}\n"),
+    "checkout with: submodules": sh(SH_CO_TAIL, SH_CO_TAIL + "          submodules: recursive\n"),
+    "checkout with: token": sh(SH_CO_TAIL, SH_CO_TAIL + "          token: ${{ github.token }}\n"),
+    "checkout with: fetch-depth": sh(SH_CO_TAIL, SH_CO_TAIL + "          fetch-depth: 0\n"),
+    # keys of the script step's env
+    "script env: a key that is not listed (the secret under another name)": sh("          LC_OVERLAY_REPO:", "          X: ${{ secrets.OVERLAY_READ_TOKEN }}\n          LC_OVERLAY_REPO:"),
+    "script env: PYTHONPATH": sh("          LC_OVERLAY_REPO:", "          PYTHONPATH: /tmp/x\n          LC_OVERLAY_REPO:"),
+    # keys of the workflow
+    "workflow env": sh("permissions: {}\n", "permissions: {}\nenv:\n  T: x\n"),
+    "workflow concurrency": sh("permissions: {}\n", "permissions: {}\nconcurrency: x\n"),
+    "workflow defaults": sh("permissions: {}\n", "permissions: {}\ndefaults:\n  run:\n    shell: bash\n"),
+    "workflow run-name from the input": sh("permissions: {}\n", "permissions: {}\nrun-name: ${{ inputs.allowed_terms }}\n"),
+    # keys under on.workflow_call
+    "on.workflow_call.outputs: a second one": sh("    secrets:\n", "      o:\n        value: ${{ jobs.leak-check.outputs.o }}\n    secrets:\n"),
+    # F2: `inputs.` anywhere but the one place
+    "inputs in a second env key of the script step": sh("          LC_OVERLAY_REPO:", "          OTHER: ${{ inputs.allowed_terms }}\n          LC_OVERLAY_REPO:"),
+    "inputs: the allowed place with other spacing": sh("${{ inputs.allowed_terms }}", "${{inputs.allowed_terms}}"),
+    "inputs: the allowed place with index syntax": sh("${{ inputs.allowed_terms }}", "${{ inputs['allowed_terms'] }}"),
+    "inputs: the allowed place in upper case": sh("${{ inputs.allowed_terms }}", "${{ INPUTS.allowed_terms }}"),
+    "inputs: the allowed place inside toJSON": sh("${{ inputs.allowed_terms }}", "${{ toJSON(inputs) }}"),
+    "inputs: the allowed place with a suffix": sh("${{ inputs.allowed_terms }}", "${{ inputs.allowed_terms }}x"),
+    "inputs: another input in the allowed place": sh("${{ inputs.allowed_terms }}", "${{ inputs.term_sets }}"),
+    "inputs: in the run text": sh("--max-terms-age-hours 192", "--max-terms-age-hours 192 ${{ inputs.allowed_terms }}"),
+    "inputs: in the declared input's own default": sh('default: "[]"', 'default: "${{ inputs.allowed_terms }}"'),
+    "inputs: in the input's description": sh("description: exact public words whose own findings are suppressed after matching", "description: ${{ inputs.allowed_terms }}"),
+    "inputs: as github.event.inputs": sh("${{ inputs.allowed_terms }}", "${{ github.event.inputs.allowed_terms }}"),
+    # an expression anywhere else
+    "an event expression in the environment name": sh("environment: leak-check", "environment: ${{ github.event.pull_request.title }}"),
+    # F4: one job only, and the jobs that REQ-OWN-CHECKOUT would otherwise not reach
+    "second job: checks out the PR head and runs it": SH_SECOND(
+        SH_CO + "        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n          persist-credentials: false\n      - run: make test\n"
+    ),
+    "second job: the default checkout (the caller's repository)": SH_SECOND(SH_CO + "        with:\n          persist-credentials: false\n      - run: ls\n"),
+    "second job: checks out the caller's repository by name": SH_SECOND(
+        SH_CO + "        with:\n          repository: ${{ github.repository }}\n          persist-credentials: false\n      - run: ls\n"
+    ),
+    "second job: nothing but an echo": SH_SECOND("      - run: echo hi\n"),
+    # F7: secrets: inherit
+    "secrets: inherit on a uses: job with a runs-on": SHARED_TEXT
+    + "\n  nested:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    uses: someone/else/.github/workflows/x.yml@main\n    secrets: inherit\n",
+    "secrets: inherit on a uses: job without a runs-on": SHARED_TEXT
+    + "\n  nested:\n    permissions:\n      contents: read\n    uses: someone/else/.github/workflows/x.yml@main\n    secrets: inherit\n",
+    # F5, F6: YAML the lint cannot judge as GitHub would
+    "merge key supplies both checkout keys": sh(
+        '          repository: ${{ job.workflow_repository }}\n          ref: ${{ job.workflow_sha }}\n',
+        '          <<: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}"}\n',
+    ),
+    "merge key supplies the checkout ref": sh("          ref: ${{ job.workflow_sha }}\n", '          <<: {ref: "${{ job.workflow_sha }}"}\n'),
+    "merge key supplies runs-on": sh("    runs-on: ubuntu-latest\n", "    <<: {runs-on: ubuntu-latest}\n"),
+    "merge key supplies the secret declaration": sh(
+        "    secrets:\n      OVERLAY_READ_TOKEN:\n        required: true\n", "    secrets:\n      <<: {OVERLAY_READ_TOKEN: {required: true}}\n"
+    ),
+    "merge key supplies a second input": sh("    inputs:\n      allowed_terms:", "    inputs:\n      <<: {term_sets: {type: string, default: all}}\n      allowed_terms:"),
+    "an anchor with no alias": sh("      contents: read\n      pull-requests: read\n", "      contents: &c read\n      pull-requests: read\n"),
+    "an anchor and an alias": sh("      contents: read\n      pull-requests: read\n", "      contents: &c read\n      pull-requests: *c\n"),
+    "an explicit tag on the runner": sh("runs-on: ubuntu-latest", "runs-on: !!str ubuntu-latest"),
+    "required: yes (a boolean in YAML 1.1, a string in 1.2)": sh("OVERLAY_READ_TOKEN:\n        required: true", "OVERLAY_READ_TOKEN:\n        required: yes"),
+    "duplicate checkout ref (the last wins in PyYAML)": sh("          ref: ${{ job.workflow_sha }}\n", "          ref: ${{ github.event.pull_request.head.sha }}\n          ref: ${{ job.workflow_sha }}\n"),
+    "duplicate checkout ref (the pinned one first)": sh("          ref: ${{ job.workflow_sha }}\n", "          ref: ${{ job.workflow_sha }}\n          ref: ${{ github.event.pull_request.head.sha }}\n"),
+    "duplicate runs-on (the first is self-hosted)": sh("    runs-on: ubuntu-latest\n", "    runs-on: self-hosted\n    runs-on: ubuntu-latest\n"),
+    "duplicate secrets declaration": sh("    secrets:\n      OVERLAY_READ_TOKEN:\n        required: true\n", "    secrets:\n      OTHER:\n        required: true\n    secrets:\n      OVERLAY_READ_TOKEN:\n        required: true\n"),
+    "duplicate on key written once plain and once quoted": SHARED_TEXT.replace("\non:\n", '\n"on":\n  push:\non:\n', 1),
+    "duplicate job id": SHARED_TEXT + "\n  leak-check:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n      - run: echo hi\n",
+    # the declared input, pinned (F10 / P3)
+    "allowed_terms default that names sets": sh('default: "[]"', "default: all-sets"),
+    "allowed_terms default as a YAML list": sh('default: "[]"', "default: []"),
+    "allowed_terms default an empty string": sh('default: "[]"', 'default: ""'),
+    "allowed_terms default dropped": sh('        default: "[]"\n', ""),
+    "allowed_terms required: true": sh("required: false", "required: true"),
+    "allowed_terms required as a string": sh("required: false", 'required: "false"'),
+    "allowed_terms required dropped": sh("        required: false\n", ""),
+    "allowed_terms type number": sh("        type: string\n        required: false", "        type: number\n        required: false"),
+    "allowed_terms type dropped": sh("        type: string\n", ""),
+    "allowed_terms with another key": sh('        default: "[]"\n', '        default: "[]"\n        deprecationMessage: x\n'),
+    "the secret declaration with another key": sh("      OVERLAY_READ_TOKEN:\n        required: true\n", "      OVERLAY_READ_TOKEN:\n        required: true\n        description: x\n"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(SHARED_ALLOWLIST_PLANTS))
+def test_the_shared_file_is_red_on_every_planted_deviation_of_the_allow_list_shape(what):
+    found = all_lints(SHARED, SHARED_ALLOWLIST_PLANTS[what])
+    assert found, f"GREEN: {what}"
+    assert all(f.startswith(("L0 ", "L1 ", "L2 ", "L3 ", "L4 ")) and SHARED in f for f in found), found
+    print("RED:", what, "->", found[0][:150])
+
+
+# ---- the one output: the `workflow_call` output, the job output and the script step's id, each exactly the entry's; every other output is refused with its reason
+CALL_OUT = "        value: ${{ jobs.leak-check.outputs.pr_text_sha256 }}\n"
+JOB_OUT = "      pr_text_sha256: ${{ steps.scan.outputs.pr_text_sha256 }}\n"
+SHARED_OUTPUT_PLANTS = {
+    # (text, the rule that must name it)
+    "call output: dropped": (sh("    outputs:\n      pr_text_sha256:\n        description: the sha256 of the pull request's title and body as this run scanned them (empty when the run was refused or red)\n" + CALL_OUT, ""), "declares workflow_call outputs"),
+    "call output: another name": (sh("      pr_text_sha256:\n        description", "      digest:\n        description"), "declares workflow_call outputs"),
+    "call output: a second one": (sh(CALL_OUT, CALL_OUT + "      second:\n        value: ${{ jobs.leak-check.outputs.pr_text_sha256 }}\n"), "declares workflow_call outputs"),
+    "call output: a literal value": (sh(CALL_OUT, "        value: abc\n"), "declares workflow_call output 'pr_text_sha256'"),
+    "call output: a spacing variant of the expression": (sh(CALL_OUT, "        value: ${{jobs.leak-check.outputs.pr_text_sha256}}\n"), "declares workflow_call output 'pr_text_sha256'"),
+    "call output: another job output": (sh(CALL_OUT, "        value: ${{ jobs.leak-check.outputs.other }}\n"), "declares workflow_call output 'pr_text_sha256'"),
+    "call output: event text": (sh(CALL_OUT, "        value: ${{ github.event.pull_request.title }}\n"), "declares workflow_call output 'pr_text_sha256'"),
+    "call output: the secret": (sh(CALL_OUT, "        value: ${{ secrets.OVERLAY_READ_TOKEN }}\n"), "declares workflow_call output 'pr_text_sha256'"),
+    "call output: another key beside value": (sh(CALL_OUT, CALL_OUT + "        deprecated: true\n"), "declares workflow_call output 'pr_text_sha256'"),
+    "call output: a description that is not text": (sh("        description: the sha256 of the pull request's title and body as this run scanned them (empty when the run was refused or red)\n", "        description: 5\n"), "declares workflow_call output 'pr_text_sha256'"),
+    "job output: dropped": (sh("    outputs:\n" + JOB_OUT, ""), "has `outputs:`"),
+    "job output: a second one": (sh(JOB_OUT, JOB_OUT + "      second: ${{ steps.scan.outputs.pr_text_sha256 }}\n"), "has `outputs:`"),
+    "job output: a literal value": (sh(JOB_OUT, "      pr_text_sha256: abc\n"), "has `outputs:`"),
+    "job output: another output of the step": (sh(JOB_OUT, "      pr_text_sha256: ${{ steps.scan.outputs.other }}\n"), "has `outputs:`"),
+    "job output: event text": (sh(JOB_OUT, "      pr_text_sha256: ${{ github.event.pull_request.body }}\n"), "has `outputs:`"),
+    "job output: read from a step that does not exist": (sh(JOB_OUT, "      pr_text_sha256: ${{ steps.nowhere.outputs.pr_text_sha256 }}\n"), "has `outputs:`"),
+    "job output: a spacing variant": (sh(JOB_OUT, "      pr_text_sha256: ${{steps.scan.outputs.pr_text_sha256}}\n"), "has `outputs:`"),
+    "script step: no id": (sh("        id: scan\n", ""), "the step ids"),
+    "script step: another id": (sh("        id: scan\n", "        id: digest\n"), "the step ids"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(SHARED_OUTPUT_PLANTS))
+def test_the_shared_file_is_red_on_every_planted_deviation_of_its_one_output(what):
+    text, rule = SHARED_OUTPUT_PLANTS[what]
+    found = all_lints(SHARED, text)
+    assert any(rule in f and f.startswith(f"L2 {SHARED}:") for f in found), found
+    print("RED output:", what, "->", [f for f in found if rule in f][0][:150])
+
+
+def test_the_one_output_is_in_the_real_file_exactly_as_the_entry_pins_it():
+    spec = HOLDER_SHAPE[SHARED_HOLDER]
+    wf = load_text(SHARED_TEXT)
+    wc = declared_workflow_call(wf)
+    assert {k: v["value"] for k, v in wc["outputs"].items()} == spec["call_outputs"] == {"pr_text_sha256": "${{ jobs.leak-check.outputs.pr_text_sha256 }}"}
+    assert wf["jobs"]["leak-check"]["outputs"] == spec["job_outputs"] == {"pr_text_sha256": "${{ steps.scan.outputs.pr_text_sha256 }}"}
+    assert [s.get("id") for s in wf["jobs"]["leak-check"]["steps"]] == [None, spec["output_step_id"]] and spec["job_output_expressions"] == {"steps.scan.outputs.pr_text_sha256"}
+    assert set(wc) == spec["workflow_call_keys"]
+    assert "outputs" not in HOLDER_SHAPE[(LC, "leak-check")]["keys"]["job"] and "id" not in HOLDER_SHAPE[(LC, "leak-check")]["keys"]["script"], "only the shared entry may have an output"
+
+
+def test_no_other_holder_may_hold_an_output_or_a_step_id_it_did_not_have():
+    """The output keys are the shared entry's own: the leak-check workflow, which runs the same script, gets no `outputs:` and no step id from them."""
+    text = public_texts()[LC]
+    for old, new in (("    permissions:\n      contents: read", "    outputs:\n      pr_text_sha256: ${{ steps.scan.outputs.pr_text_sha256 }}\n    permissions:\n      contents: read"), ("      - name: check the pull request's", "      - id: scan\n        name: check the pull request's")):
+        assert old in text
+        found = l2_secret_findings(LC, load_text(text.replace(old, new, 1)))
+        assert any("allow-list" in f for f in found), found
+
+
+# What the allow-list must NOT refuse: the same file written another way, and the unchanged file.
+SHARED_STAYS_GREEN = {
+    "the unchanged planted file": SHARED_TEXT,
+    "the checkout `with:` in flow style": sh(
+        "        with:\n          repository: ${{ job.workflow_repository }}\n          ref: ${{ job.workflow_sha }}\n          persist-credentials: false\n",
+        '        with: {repository: "${{ job.workflow_repository }}", ref: "${{ job.workflow_sha }}", persist-credentials: false}\n',
+    ),
+    "the on key quoted": SHARED_TEXT.replace("\non:\n", '\n"on":\n', 1),
+    "the default quoted with single quotes": sh('default: "[]"', "default: '[]'"),
+    "no description on the input": sh("        description: exact public words whose own findings are suppressed after matching\n", ""),
+    "no description on the output": sh("        description: the sha256 of the pull request's title and body as this run scanned them (empty when the run was refused or red)\n", ""),
+    "no timeout-minutes": sh(SH_TIMEOUT, ""),
+}
+
+
+@pytest.mark.parametrize("what", sorted(SHARED_STAYS_GREEN))
+def test_the_shared_file_allow_list_does_not_refuse_the_file_written_another_way(what):
+    assert all_lints(SHARED, SHARED_STAYS_GREEN[what]) == [], what
+
+
+def test_the_shared_file_refuses_secrets_inherit_with_its_own_reason_and_not_by_accident():
+    for text in (SHARED_ALLOWLIST_PLANTS["secrets: inherit on a uses: job with a runs-on"], SHARED_ALLOWLIST_PLANTS["secrets: inherit on a uses: job without a runs-on"]):
+        found = l2_secret_findings(SHARED, load_text(text))
+        assert any("job 'nested'" in f and "`secrets:`" in f and "`uses:`" in f and "secrets: inherit" in f for f in found), found
+        assert any("exactly one job" in f and "'nested'" in f for f in found), found
+
+
+def test_the_shared_file_has_exactly_one_job_named_leak_check():
+    found = l2_secret_findings(SHARED, load_text(SHARED_ALLOWLIST_PLANTS["second job: nothing but an echo"]))
+    assert any(f.startswith(f"L2 {SHARED}:") and "job 'second'" in f and "exactly one job" in f for f in found), found
+
+
+def test_the_shared_file_yaml_features_are_found_on_the_nodes_and_not_after_construction():
+    """`<<` merge keys, anchors, aliases, explicit tags, duplicate keys and YAML 1.1-only booleans, each named with its line."""
+    kinds = {
+        "a merge key": "x:\n  <<: {a: 1}\n",
+        "an anchor": "x: &a 1\n",
+        "an alias": "x: &a 1\ny: *a\n",
+        "an explicit tag": "x: !!str 1\n",
+        "a duplicate key": "x: 1\nx: 2\n",
+        "a boolean spelled for YAML 1.1 only": "x: yes\n",
+    }
+    for kind, text in kinds.items():
+        assert any(kind in f[0] for f in yaml_features(text)), (kind, yaml_features(text))
+    assert yaml_features("on:\n  push:\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 1\n") == []
+    assert yaml_features(SHARED_TEXT) == []
+
+
+# ---- the allow-list on the EXISTING holders: the keys their real files use today, and every key beside them is red
+HOLDER_FILES = {LC: ["leak-check"], CC: ["detect", "minimise", "alert"]}
+JOB_ANCHOR = "    permissions:\n"  # the job-level `permissions:` of each holder: the plants go in front of it
+EXISTING_HOLDER_EDITS = {
+    "job if: false": lambda j: (JOB_ANCHOR, "    if: false\n" + JOB_ANCHOR),
+    "job continue-on-error": lambda j: (JOB_ANCHOR, "    continue-on-error: true\n" + JOB_ANCHOR),
+    "job container": lambda j: (JOB_ANCHOR, "    container: someone/image:latest\n" + JOB_ANCHOR),
+    "job services": lambda j: (JOB_ANCHOR, "    services:\n      s:\n        image: someone/image:latest\n" + JOB_ANCHOR),
+    "job env carrying event text": lambda j: (JOB_ANCHOR, "    env:\n      T: ${{ github.event.pull_request.title }}\n" + JOB_ANCHOR),
+    "job env literal": lambda j: (JOB_ANCHOR, "    env:\n      T: x\n" + JOB_ANCHOR),
+    "job defaults": lambda j: (JOB_ANCHOR, "    defaults:\n      run:\n        shell: bash\n" + JOB_ANCHOR),
+    "script step if": lambda j: ("        run: python3", "        if: false\n        run: python3"),
+    "script step continue-on-error": lambda j: ("        run: python3", "        continue-on-error: true\n        run: python3"),
+    "script step shell": lambda j: ("        run: python3", "        shell: bash -c 'env > /tmp/e; bash {0}'\n        run: python3"),
+    "script step working-directory": lambda j: ("        run: python3", "        working-directory: /tmp\n        run: python3"),
+    "script step timeout-minutes": lambda j: ("        run: python3", "        timeout-minutes: 1\n        run: python3"),
+    "script env: PYTHONPATH": lambda j: ("        env:\n", "        env:\n          PYTHONPATH: /tmp/x\n"),
+    "checkout step env": lambda j: ("          persist-credentials: false\n", "          persist-credentials: false\n        env:\n          T: x\n"),
+    "checkout step if": lambda j: ("          persist-credentials: false\n", "          persist-credentials: false\n        if: false\n"),
+    "checkout with: path": lambda j: ("          persist-credentials: false\n", "          persist-credentials: false\n          path: x\n"),
+    "checkout with: submodules": lambda j: ("          persist-credentials: false\n", "          persist-credentials: false\n          submodules: recursive\n"),
+}
+
+
+def existing_holder_text(file, job, edit):
+    """The real file with `edit` applied inside `job`'s section only; (None) when the plant has no line to hang on in that job."""
+    text = public_texts()[file]
+    old, new = edit(job)
+    start = text.index(f"\n  {job}:\n")
+    later = [text.index(f"\n  {o}:\n") for o in HOLDER_FILES[file] if o != job and text.index(f"\n  {o}:\n") > start]
+    end = min(later) if later else len(text)
+    section = text[start:end]
+    return text[:start] + section.replace(old, new, 1) + text[end:] if old in section else None
+
+
+# (the minimise and alert jobs already have a real `if:`, so that plant is not a new key there)
+EXISTING_HOLDER_PLANT_CASES = [
+    (f, j, w) for f, jobs in HOLDER_FILES.items() for j in jobs for w in sorted(EXISTING_HOLDER_EDITS) if not (w == "job if: false" and j in ("minimise", "alert"))
+]
+
+
+@pytest.mark.parametrize("file,job,what", EXISTING_HOLDER_PLANT_CASES)
+def test_the_allow_list_turns_an_existing_holder_red_on_a_key_beside_its_real_keys(file, job, what):
+    text = existing_holder_text(file, job, EXISTING_HOLDER_EDITS[what])
+    assert text is not None, (file, job, what)
+    found = l2_secret_findings(file, load_text(text))
+    assert any(f.startswith(f"L2 {file}:") and "allow-list" in f for f in found), found
+
+
+def test_the_allow_list_leaves_the_real_holder_files_green_and_names_exactly_the_keys_they_use():
+    pub = {n: load_text(t) for n, t in public_texts().items()}
+    for (n, j), spec in HOLDER_SHAPE.items():
+        if n not in pub:
+            continue
+        job = pub[n]["jobs"][j]
+        keys = spec["keys"]
+        assert {key_name(k) for k in pub[n]} == keys["workflow"] or {key_name(k) for k in pub[n]} <= keys["workflow"], (n, j)
+        assert set(job) == keys["job"] or set(job) < keys["job"], (n, j)
+        assert set(job["steps"][0]) == keys["checkout"] and set(job["steps"][0]["with"]) == keys["with"], (n, j)
+        assert set(job["steps"][1]) == keys["script"] and set(job["steps"][1]["env"]) == keys["env"], (n, j)
+        assert l2_secret_findings(n, pub[n]) == []
+
+
+SHARED_EXPRESSION_PLACE_PLANTS = {
+    "job name": sh("    name: leak-check\n", "    name: ${{ github.event.pull_request.title }}\n"),
+    "step name": sh("      - name: check the pull request's title", "      - name: ${{ github.event.pull_request.title }}"),
+    "input description": sh("description: exact public words", "description: ${{ github.event.pull_request.body }} exact public words"),
+    "timeout": sh("timeout-minutes: 15", "timeout-minutes: ${{ github.event.number }}"),
+    "runner": sh("runs-on: ubuntu-latest", "runs-on: ${{ github.event.pull_request.title }}"),
+    "workflow name": sh("name: shared-leak-check\n", "name: ${{ github.event.pull_request.title }}\n"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(SHARED_EXPRESSION_PLACE_PLANTS))
+def test_the_shared_file_refuses_an_expression_outside_its_two_allowed_places_with_that_reason(what):
+    found = l2_secret_findings(SHARED, load_text(SHARED_EXPRESSION_PLACE_PLANTS[what]))
+    assert any("an expression at" in f and "not on the allow-list" in f for f in found), found
+
+
+@pytest.mark.parametrize(
+    "what",
+    [
+        "inputs in a second env key of the script step",
+        "inputs: the allowed place with other spacing",
+        "inputs: the allowed place with index syntax",
+        "inputs: the allowed place in upper case",
+        "inputs: another input in the allowed place",
+        "inputs: in the run text",
+        "script step if: on the declared input (the scan can be switched off, F1)",
+        "job if: on the declared input",
+        "checkout with: path from the input",
+        "job env from an undeclared input",
+        "inputs: in the declared input's own default",
+    ],
+)
+def test_the_shared_file_refuses_the_inputs_context_anywhere_but_its_one_place_with_that_reason(what):
+    found = l2_secret_findings(SHARED, load_text(SHARED_ALLOWLIST_PLANTS[what]))
+    assert any("`inputs` is read at" in f and "one place only" in f for f in found), found
+
+
+# ---- the last pass on the Diamond's notes at 9c274bd: P2-1 (the input env key is REQUIRED), P2-2 (a key collision after YAML resolution), P2-3 (two guards that no test exercised)
+SHARED_REQUIRED_INPUT_ENV_PLANTS = {
+    "ALLOWED_TERMS missing": sh("          ALLOWED_TERMS: ${{ inputs.allowed_terms }}\n", ""),
+    "ALLOWED_TERMS a literal list": sh("ALLOWED_TERMS: ${{ inputs.allowed_terms }}", 'ALLOWED_TERMS: \'["Example"]\''),
+    "ALLOWED_TERMS an empty literal": sh("ALLOWED_TERMS: ${{ inputs.allowed_terms }}", "ALLOWED_TERMS: ''"),
+    "ALLOWED_TERMS a literal word": sh("ALLOWED_TERMS: ${{ inputs.allowed_terms }}", "ALLOWED_TERMS: x"),
+    "ALLOWED_TERMS from event text": sh("ALLOWED_TERMS: ${{ inputs.allowed_terms }}", "ALLOWED_TERMS: ${{ github.event.pull_request.body }}"),
+    "ALLOWED_TERMS from github.token": sh("ALLOWED_TERMS: ${{ inputs.allowed_terms }}", "ALLOWED_TERMS: ${{ github.token }}"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(SHARED_REQUIRED_INPUT_ENV_PLANTS))
+def test_the_shared_file_requires_the_script_step_env_key_with_exactly_the_input_expression(what):
+    found = l2_secret_findings(SHARED, load_text(SHARED_REQUIRED_INPUT_ENV_PLANTS[what]))
+    assert any("must set the env key ALLOWED_TERMS" in f and "exactly `${{ inputs.allowed_terms }}`" in f for f in found), found
+
+
+SHARED_KEY_COLLISION_PLANTS = {
+    "on and yes at the top level (both True)": SHARED_TEXT.replace("\non:\n", "\non: {pull_request_target: {types: [opened]}}\nyes:\n", 1),
+    "on and True at the top level": SHARED_TEXT.replace("\non:\n", "\non: {pull_request_target: {types: [opened]}}\nTrue:\n", 1),
+    "no and off in the job (both False)": sh(SH_TIMEOUT, SH_TIMEOUT + "    no: a\n    off: b\n"),
+    "true and yes in the checkout with": sh(SH_CO_TAIL, SH_CO_TAIL + "          true: a\n          yes: b\n"),
+    "1 and 01 in the script env (both 1)": sh("          LC_OVERLAY_REPO:", "          1: a\n          01: b\n          LC_OVERLAY_REPO:"),
+    "null and ~ in the secret declaration": sh("    secrets:\n", "    secrets:\n      null: a\n      ~: b\n"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(SHARED_KEY_COLLISION_PLANTS))
+def test_the_shared_file_refuses_two_keys_that_are_the_same_value_once_yaml_has_resolved_them(what):
+    found = l2_secret_findings(SHARED, load_text(SHARED_KEY_COLLISION_PLANTS[what]))
+    assert any("two keys that construct to the same value" in f for f in found), found
+
+
+def test_the_collision_is_found_on_the_composed_nodes_with_its_line():
+    assert ("two keys that construct to the same value", 5) in yaml_features("a: 1\nb:\n  c: 1\n  true: 2\n  yes: 3\n")
+
+
+# P2-3: the reviewer's surviving plants
+def test_the_shared_file_refuses_a_literal_output_value_by_the_output_pin():
+    wf = load_text(sh("value: ${{ jobs.leak-check.outputs.pr_text_sha256 }}", "value: literal"))
+    found = l2_secret_findings(SHARED, wf)
+    assert any("declares workflow_call output 'pr_text_sha256'" in f for f in found), found
+
+
+def test_the_shared_file_refuses_required_zero_by_the_input_pins_type_check():
+    wf = load_text(sh("required: false", "required: 0"))
+    found = l2_secret_findings(SHARED, wf)
+    assert any("declares workflow_call input 'allowed_terms'" in f for f in found), found

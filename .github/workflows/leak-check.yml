@@ -6,7 +6,7 @@
 # WHAT IT CHECKS WITH. tools/disclosure_guard.py of the base checkout, with the private rules read from the private overlay repository through the API. The overlay is read with ONE
 # read-only token, the environment secret OVERLAY_READ_TOKEN, held by this job alone within its environment `leak-check`, the scope (the comment workflow's own job holds its own copy under its own environment; tests/test_public_workflows_lint.py pins that no job outside the named holders
 # and no workflow level references the secret, and that this job checks out nothing but the base). The generated neutrality terms are REQUIRED: the first line of the log is the mode line,
-# `neutrality terms: REQUIRED, sha256 <sha>, generated_at <time>, max age <N> h`, and the job FAILS when the terms are absent, unreadable or older than the limit below, when the secret is
+# `neutrality terms: REQUIRED, sha256 <sha>, generated_at <time>, max age <N> h, overlay commit <40 hex>, sets: <names>`, and the job FAILS when the terms are absent, unreadable or older than the limit below, when the secret is
 # absent (today, until the overlay exists: the check fails with a message naming the secret rather than pass without the private rules), or when the overlay cannot be read.
 # THE TERMS' AGE. The terms file must be regenerated and pushed to the overlay at least every 8 days (a daily push is the plan); this job accepts terms up to 192 hours (8 days) old
 # (`--max-terms-age-hours 192`) and fails on older ones. The guard's own 6-hour default is unchanged for local use. The mode line prints the limit it applied.

@@ -299,3 +299,94 @@ def test_every_tools_writer_passes_expect_base():
             if "expect_base" not in call and "import" not in src[max(0, m.start() - 40): m.start()]:
                 bad.append(f"{p.name}: {call[:80]}")
     assert not bad, bad
+
+
+# ---- the unread-time guard: the new value goes through the same shared detector the typed writers use ---
+
+def _slip(hours="04", minutes="2", unread="x"):
+    """A placeholder clock time, built at run time from pieces (a hook may refuse the literal in source)."""
+    return f"{hours}:{minutes}{unread}Z"
+
+
+def _run(*args):
+    return subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, text=True)
+
+
+def test_unread_time_value_is_refused_and_nothing_is_written(f):
+    G = _G()
+    before = f.read_bytes()
+    tok = _slip()
+    for apply in (False, True):
+        with pytest.raises(G.SetListItemRefused) as ei:
+            G.set_list_item(f, "N-1", "step", "wrong value", f"Checked at {tok}", apply=apply)
+        msg = str(ei.value)
+        assert "\n" not in msg and f"`{tok}`" in msg and "column 11" in msg, msg   # the detector's own 0-based column
+        assert f.read_bytes() == before
+
+
+def test_unread_time_value_through_the_CLI_exits_1_with_one_refusal_line(f):
+    before = f.read_bytes()
+    tok = _slip(unread="?")
+    for extra in ((), ("--apply",)):
+        r = _run(str(f), "N-1", "step", "wrong value", f"Seen {tok}", *extra)
+        assert r.returncode == 1, r.stdout
+        out = json.loads(r.stdout)
+        assert out["gate"] == "refused" and out["applied"] is False and f"`{tok}`" in out["reason"]
+        assert f.read_bytes() == before
+
+
+def test_the_same_token_in_backticks_is_accepted(f):
+    G = _G()
+    tok = _slip()
+    res = G.set_list_item(f, "N-1", "step", "wrong value", f"Cites `{tok}` on purpose", apply=True)
+    assert res["applied"] is True
+    assert f"- step: Cites `{tok}` on purpose" in f.read_text()
+
+
+def test_a_real_time_is_accepted(f):
+    G = _G()
+    res = G.set_list_item(f, "N-1", "step", "wrong value", "Checked at 04:21Z", apply=True)
+    assert res["applied"] is True and "unread_time_guard" not in res and "warnings" not in res
+    assert "- step: Checked at 04:21Z" in f.read_text()
+
+
+def test_the_off_switch_lets_a_placeholder_through_and_says_so(f, monkeypatch):
+    G = _G()
+    monkeypatch.setenv("FACTLATTICE_UNREAD_TIME_GUARD", "off")
+    res = G.set_list_item(f, "N-1", "step", "wrong value", f"Checked at {_slip()}", apply=True)
+    assert res["applied"] is True and res["unread_time_guard"] == "off"
+
+
+def test_an_unrecognised_switch_value_leaves_the_check_on_with_a_warning(f, monkeypatch):
+    G = _G()
+    monkeypatch.setenv("FACTLATTICE_UNREAD_TIME_GUARD", "of")
+    before = f.read_bytes()
+    with pytest.raises(G.SetListItemRefused):
+        G.set_list_item(f, "N-1", "step", "wrong value", f"Checked at {_slip()}", apply=True)
+    assert f.read_bytes() == before
+    res = G.set_list_item(f, "N-1", "step", "wrong value", "Checked at 04:21Z", apply=True)
+    assert any("unrecognised value" in w for w in res["warnings"])
+
+
+def test_a_detector_fault_does_not_block_and_is_warned(f, monkeypatch):
+    G = _G()
+
+    from factlattice.authoring import unread_time_shared as shared
+
+    def boom(*a, **k):
+        raise RuntimeError("detector broke")
+    monkeypatch.setattr(shared, "find_unread_times", boom)
+    res = G.set_list_item(f, "N-1", "step", "wrong value", f"Checked at {_slip()}", apply=True)
+    assert res["applied"] is True
+    assert any(w.startswith("unread_time_guard_fault: RuntimeError") for w in res["warnings"]), res
+    assert "detector broke" not in json.dumps(res)
+
+
+def test_a_detector_fault_in_a_dry_run_is_warned_too(f, monkeypatch):
+    G = _G()
+
+    from factlattice.authoring import unread_time_shared as shared
+    monkeypatch.setattr(shared, "find_unread_times", lambda *a, **k: (_ for _ in ()).throw(ValueError("x")))
+    res = G.set_list_item(f, "N-1", "step", "wrong value", "Plain value")
+    assert res["applied"] is False and any(w.startswith("unread_time_guard_fault: ValueError") for w in res["warnings"])
+    assert f.read_text() == DOC

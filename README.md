@@ -513,7 +513,10 @@ tools/                   Maintenance and benchmark tools, including freshness_be
                          disclosure_guard.py + disclosure-denylist.example.tsv (a commit-time check
                          for text you must not publish; copy the TSV and fill in your own terms),
                          and land-time helpers (key_prior_use.py, run_bounded.py, commit-if-green,
-                         pre-commit, mermaid_validate.mjs, retitle_gated.py, set_list_item_gated.py)
+                         pre-commit, mermaid_validate.mjs, retitle_gated.py, set_list_item_gated.py),
+                         and registry_check.py (asks the engine's own memory-only boot step whether a corpus registry file
+                         would be refused or a corpus failed, before the file is installed; it reads no root, prints no paths
+                         and does print corpus ids, private ones included)
 ```
 
 `specs/` is the dogfood proof and the fastest way to evaluate the claims on this page. It is

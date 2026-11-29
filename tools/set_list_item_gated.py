@@ -24,7 +24,9 @@ CONCURRENCY (residual, inherent to an advisory lock: an UNLOCKED writer landing 
 bytes>)`: the bytes it gated are re-checked under the per-file lock (a concurrent edit => refusal). A CRLF file
 is refused.
 REFUSED outright: a single-valued key (use lts_add_property), `part-of` (placement: use move), a nested-block
-value (out of scope here), a NEW_VALUE containing a newline, an EXPECT_OLD that is not an element, a line
+value (out of scope here), a NEW_VALUE containing a newline, a NEW_VALUE holding an unquoted placeholder clock
+time (the typed writers' own check: same detector, same quote exemption, same off switch; if the detector itself
+faults the write is NOT blocked and the output carries a warning), an EXPECT_OLD that is not an element, a line
 that cannot be located unambiguously.
 
 Dry run is the DEFAULT (prints one JSON object). `--apply` writes. Exit 0 = pass, 1 = refused (nothing
@@ -34,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import functools
 import json
 import os
 import re
@@ -41,6 +44,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from factlattice.authoring import unread_time_guard as _unread  # noqa: E402
 from factlattice.parser import parse_text  # noqa: E402
 
 
@@ -67,13 +71,45 @@ def _candidate(text: str, line_no: int, key: str, new_value: str) -> str:
     return "\n".join(lines)
 
 
-def set_list_item(path, node_id: str, key: str, expect_old: str, new_value: str, *, index: int | None = None,
-                  apply: bool = False, proposer: str | None = None, reason: str | None = None) -> dict:
-    p = Path(path).expanduser()
+def _unread_guarded(fn):
+    """Run `fn` with the writers' placeholder-time check armed: a detector fault does not block (FAIL OPEN, as the
+    writers do) and adds the writers' warning; with the switch off the output carries the writers' off marker."""
+    @functools.wraps(fn)
+    def wrapper(*a, **k):
+        _unread.begin()
+        try:
+            out = fn(*a, **k)
+            fault = _unread.take()      # empty after --apply: the write step consumed (and ledgered) it
+            if fault:
+                out["warnings"] = list(out.get("warnings") or []) + [_unread.fault_warning(fault, False)]
+            return _unread.stamp(out)
+        finally:
+            _unread.end()
+    return wrapper
+
+
+def _check_new_value(key: str, new_value: str) -> None:
     if "\n" in new_value or "\r" in new_value or not new_value.strip():
         raise SetListItemRefused("the new value is empty or contains a newline.")
     if key == "part-of":
         raise SetListItemRefused("`part-of` is placement: use move (design note §1), not a list-item swap.")
+    found = _unread.refusal({"value": new_value})     # the typed writers' own check: same detector and exemption
+    if found:
+        raise SetListItemRefused(found[0])
+
+
+def _receipt_warnings(out: dict, p: Path) -> None:
+    from factlattice.authoring.edit import oob_warnings
+    warns = oob_warnings(out["ledger"], p)      # the writers' own receipt warnings, incl. the detector-fault line
+    if warns:
+        out["warnings"] = list(warns)
+
+
+@_unread_guarded
+def set_list_item(path, node_id: str, key: str, expect_old: str, new_value: str, *, index: int | None = None,
+                  apply: bool = False, proposer: str | None = None, reason: str | None = None) -> dict:
+    p = Path(path).expanduser()
+    _check_new_value(key, new_value)
     try:
         base = p.read_bytes()                      # read ONCE as bytes; the write re-checks these under the lock
         text = base.decode("utf-8")
@@ -161,6 +197,7 @@ def set_list_item(path, node_id: str, key: str, expect_old: str, new_value: str,
             raise SetListItemRefused(str(e)) from e
         out["applied"] = True
         out["ledger"] = getattr(written, "ledger", None)
+        _receipt_warnings(out, p)
     return out
 
 

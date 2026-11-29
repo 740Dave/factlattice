@@ -187,6 +187,23 @@ BUILTIN_RULES = [
          'ROOT = "/home/jdoe/corpora"',
          "same as absolute-home-path, on Linux.",
          "builtin"),
+    # A hardware (MAC) address: six hex pairs joined by ONE separator, all `:` or all `-` (never mixed, so a time range such as
+    # HH:MM:SS-HH:MM:SS is not one), in either case. Boundary: it is not part of a longer run of hex PAIRS (a pair-and-separator
+    # directly before it, or a separator-and-pair directly after it, blocks the match), and an adjacent word that merely ends or
+    # starts in a hex letter does not block it, so `mac:<addr>`, `dev-<addr>` and `<addr>: ARP` all match. The documentation range
+    # (first five pairs 00:00:5E:00:53, either separator, any case; RFC 7042) is exempt. Seven or eight pairs and twelve bare hex
+    # digits are not matched. Known limit: two addresses joined by a single hyphen are not matched. The control is built at run
+    # time from pairs that are not a real vendor prefix.
+    Rule("mac-address",
+         r"(?<![0-9a-f])(?<!(?<![0-9a-z])[0-9a-f]{2}[:-])(?!00[:-]00[:-]5e[:-]00[:-]53[:-])"
+         r"[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}(?![0-9a-f])(?![:-][0-9a-f]{2}(?![0-9a-z]))",
+         ":".join(("02", "ab", "cd", "ef", "01", "23")),
+         "a hardware (MAC) address: it identifies one real device on one network. Use the documentation range "
+         "(first five pairs 00:00:5E:00:53) or a placeholder. Matched: six hex pairs joined by one separator, all ':' or all '-' "
+         "(not mixed), in either case, not part of a longer run of hex pairs. Not matched: the documentation range, mixed separators, "
+         "seven or eight pairs, twelve bare hex digits, and the dotted form (xxxx.xxxx.xxxx), which this rule leaves out. "
+         "Known limit: two addresses joined by a single hyphen are not matched.",
+         "builtin"),
 ]
 
 # NEGATIVE controls: the SYNTHETIC forms this guard demands as the fix must not trip
@@ -202,6 +219,12 @@ CONTROL_CLEAN = [
     "clone it to /Users/you/factlattice",
     "export ROOT=/Users/<your-name>/checkout",
     "export ROOT=$HOME/checkout",
+    # the MAC rule's exemptions and non-matches (built at run time, so this file holds no address-shaped literal)
+    "nic " + ":".join(("00", "00", "5e", "00", "53", "ab")),
+    "nic " + "-".join(("00", "00", "5E", "00", "53", "AB")),
+    "run " + ":".join(("02", "ab", "cd", "ef", "01", "23", "45")),
+    "key " + "02abcdef0123",
+    "took " + ":".join(("12", "50", "36")) + "-" + ":".join(("12", "57", "22")),
 ]
 
 # EXACT paths, not prefixes: `tools/disclosure_guard.py.bak-x` and `tools/pre-commit-x` are scanned.
