@@ -283,6 +283,32 @@ def _checks_skip_summary(name, skip_suite, suite_ran, junit):
         print("[ci_step] checks: skipped-test summary not printed: the suite did not run (an earlier step was red)")
 
 
+SUITE_WARN_FRACTION = 0.8  # the suite step is warned about (never failed) when it used at least this share of its limit
+
+
+def suite_budget_lines(name, seconds, limit):
+    """The lines that put the suite step's wall time next to its limit: always `[ci_step] <name>: suite <S> s of <L> s limit (<P>%)`, and a WARNING line too
+    when S is at least 80% of L. Lines only: the caller prints them and the exit status is never touched (a warning must not fail the queue)."""
+    if not limit:  # no usable limit (0 or None): there is nothing to compare the time with, so no line rather than a crash
+        return []
+    pct = round(100 * seconds / limit)
+    lines = [f"[ci_step] {name}: suite {seconds:.1f} s of {limit:g} s limit ({pct}%)"]
+    if seconds >= SUITE_WARN_FRACTION * limit:
+        lines.append(f"[ci_step] {name}: WARNING: the suite used {pct}% of its {limit:g} s limit (80% threshold): near its limit")
+    return lines
+
+
+def run_step(name, argv, tree, limit, env, is_suite):
+    """run_argv, and for the suite step the budget line after it, whatever the rc (a timeout included). The retry (retry_failed_tests) calls run_argv
+    directly, so it prints no budget line of its own. -> the exit status of run_argv, untouched."""
+    started = time.monotonic()
+    rc = run_argv(name, argv, tree, limit, env)
+    if is_suite:
+        for line in suite_budget_lines(name, time.monotonic() - started, limit):
+            print(line, flush=True)
+    return rc
+
+
 def run_check(name, tree, timeout=None, env=None, retry_flaky=False, retry_info=None, gate_dir=None, skip_suite=False):
     """Run every step of check NAME in order; stop at the first red one. -> that step's exit status (0 when all are green).
     `timeout`, when given, replaces each step's own limit (the CLI's --timeout).
@@ -317,7 +343,7 @@ def run_check(name, tree, timeout=None, env=None, retry_flaky=False, retry_info=
         collected = (None, "")
         if retry_flaky and is_suite and argv[-1] == "tests":  # BEFORE attempt 1: see collect_ids
             collected = collect_ids(argv, tree, env)
-        rc = run_argv(name, argv, tree, timeout or default_timeout, env)
+        rc = run_step(name, argv, tree, timeout or default_timeout, env, is_suite)
         if rc and retry_flaky and is_suite:  # ONLY the pytest step; lint, lock sources, pip-audit, gitleaks and smoke are deterministic
             ids, why = retryable_failures(rc, junit)
             if ids is None:

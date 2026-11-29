@@ -141,3 +141,88 @@ def test_P3_missing_file_and_bad_encoding_are_Refused_and_the_CLI_prints_JSON(f,
         RG.retitle(f, "N-1", "x")
     r = _run(str(tmp_path / "nope.lts"), "N-1", "x")
     assert r.returncode == 1 and json.loads(r.stdout)["gate"] == "refused", r.stderr
+
+
+# ---- the unread-time guard: the title goes through the same shared detector the typed writers use ---
+
+def _slip(hours="04", minutes="2", unread="x"):
+    """A placeholder clock time, built at run time from pieces (a hook may refuse the literal in source)."""
+    return f"{hours}:{minutes}{unread}Z"
+
+
+def test_unread_time_title_is_refused_and_nothing_is_written(f):
+    import retitle_gated as RG
+    before = f.read_bytes()
+    tok = _slip()
+    with pytest.raises(RG.RetitleRefused) as ei:
+        RG.retitle(f, "N-1", f"Checked at {tok}", apply=True)
+    msg = str(ei.value)
+    assert "\n" not in msg and f"`{tok}`" in msg and "column 11" in msg, msg   # the detector's own 0-based column
+    assert f.read_bytes() == before
+
+
+def test_unread_time_title_through_the_CLI_exits_1_with_one_refusal_line(f):
+    before = f.read_bytes()
+    tok = _slip(unread="?")
+    r = _run(str(f), "N-1", f"Seen {tok}", "--apply")
+    assert r.returncode == 1, r.stdout
+    out = json.loads(r.stdout)
+    assert out["gate"] == "refused" and out["applied"] is False and f"`{tok}`" in out["reason"]
+    assert f.read_bytes() == before
+
+
+def test_the_same_token_in_backticks_is_accepted(f):
+    import retitle_gated as RG
+    tok = _slip()
+    res = RG.retitle(f, "N-1", f"Cites `{tok}` on purpose", apply=True)
+    assert res["applied"] is True
+    assert f"## Cites `{tok}` on purpose [N-1]" in f.read_text()
+
+
+def test_a_real_time_is_accepted(f):
+    import retitle_gated as RG
+    res = RG.retitle(f, "N-1", "Checked at 04:21Z", apply=True)
+    assert res["applied"] is True and "unread_time_guard" not in res and "warnings" not in res
+    assert "## Checked at 04:21Z [N-1]" in f.read_text()
+
+
+def test_the_off_switch_lets_a_placeholder_through_and_says_so(f, monkeypatch):
+    import retitle_gated as RG
+    monkeypatch.setenv("FACTLATTICE_UNREAD_TIME_GUARD", "off")
+    res = RG.retitle(f, "N-1", f"Checked at {_slip()}", apply=True)
+    assert res["applied"] is True and res["unread_time_guard"] == "off"
+
+
+def test_an_unrecognised_switch_value_leaves_the_check_on_with_a_warning(f, monkeypatch):
+    import retitle_gated as RG
+    monkeypatch.setenv("FACTLATTICE_UNREAD_TIME_GUARD", "of")
+    before = f.read_bytes()
+    with pytest.raises(RG.RetitleRefused):
+        RG.retitle(f, "N-1", f"Checked at {_slip()}", apply=True)
+    assert f.read_bytes() == before
+    res = RG.retitle(f, "N-1", "Checked at 04:21Z", apply=True)
+    assert any("unrecognised value" in w for w in res["warnings"])
+
+
+def test_a_detector_fault_does_not_block_and_is_warned(f, monkeypatch):
+    import retitle_gated as RG
+
+    from factlattice.authoring import unread_time_shared as shared
+
+    def boom(*a, **k):
+        raise RuntimeError("detector broke")
+    monkeypatch.setattr(shared, "find_unread_times", boom)
+    res = RG.retitle(f, "N-1", f"Checked at {_slip()}", apply=True)
+    assert res["applied"] is True
+    assert any(w.startswith("unread_time_guard_fault: RuntimeError") for w in res["warnings"]), res
+    assert "detector broke" not in json.dumps(res)
+
+
+def test_a_detector_fault_in_a_dry_run_is_warned_too(f, monkeypatch):
+    import retitle_gated as RG
+
+    from factlattice.authoring import unread_time_shared as shared
+    monkeypatch.setattr(shared, "find_unread_times", lambda *a, **k: (_ for _ in ()).throw(ValueError("x")))
+    res = RG.retitle(f, "N-1", "Plain title")
+    assert res["applied"] is False and any(w.startswith("unread_time_guard_fault: ValueError") for w in res["warnings"])
+    assert f.read_text() == DOC

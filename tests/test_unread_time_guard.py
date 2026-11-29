@@ -31,12 +31,18 @@ TOK = "04:2xZ"
 
 #: sha256 of factlattice/authoring/unread_time_shared.py. The other repository's copy must hash the same. An edit to
 #: the detector is a change to both halves: change both files and this pin together.
-DETECTOR_SHA256 = "eaf250185838e26052e7217760b24a9195a164373cc1bddb9f224d1e2998e1be"
+DETECTOR_SHA256 = "7e857d94fd38084fda064dab206e4fc08de501bcebe6e7286158e5672cc79889"
 
 
 # ---------------------------------------------------------------------------------- the shared fixture, the detector
 def test_the_shared_fixture_is_the_agreed_size():
-    assert len(CASES["must_hit"]) == 24 and len(CASES["must_not_hit"]) == 24 and len(CASES["must_exempt"]) == 7
+    assert len(CASES["must_hit"]) == 49 and len(CASES["must_not_hit"]) == 63 and len(CASES["must_exempt"]) == 11
+    assert len(CASES["known_miss"]) == 3
+
+
+def test_the_shared_fixture_has_no_key_this_file_does_not_read():
+    # SDLC 7.6: a new top-level key needs both twins' readers to fail on an unknown key first, so this reader does
+    assert set(CASES) == {"must_hit", "must_not_hit", "must_exempt", "known_miss"}
 
 
 @pytest.mark.parametrize("text,expected", CASES["must_hit"], ids=[c[0] for c in CASES["must_hit"]])
@@ -59,6 +65,68 @@ def test_the_caller_reports_no_must_not_hit(text):
     assert sh.find_unread_times(text) == []
 
 
+@pytest.mark.parametrize("text", CASES["known_miss"], ids=CASES["known_miss"])
+def test_a_known_miss_is_not_hit_and_is_listed_so_nobody_mistakes_it_for_covered(text):
+    # a truncated time with no Z, no " UTC" and no date or T before it is left alone ON PURPOSE (it reads as a ratio or a score);
+    # a placeholder with a Z between its minutes and its seconds is a known miss of the pattern, listed so nobody reads it as covered
+    assert sh.placeholder_tokens(text) == [] and sh.find_unread_times(text) == []
+
+
+def test_a_placeholder_token_is_reported_once_never_also_as_a_truncated_time():
+    # after a date's T, `08:2?` is a placeholder (`?` in a digit place) and also begins like a truncated time: one finding, the placeholder
+    assert [t for _, _, t in sh.placeholder_tokens("at 2026-11-26T08:2?")] == ["08:2?"]
+    assert [t for _, _, t in sh.placeholder_tokens("at 2026-11-26T08:2xZ")] == ["08:2xZ"]
+    assert [t for _, _, t in sh.placeholder_tokens("04:3Z and 04:2xZ")] == ["04:3Z", "04:2xZ"]
+    assert [h.token for h in sh.find_unread_times("2026-11-26T08:2? then 04:3Z")] == ["08:2?", "04:3Z"]
+    # a bare T before a ? is not the placeholder's prefix (unchanged), so it is reported as the truncated time it begins with
+    assert [t for _, _, t in sh.placeholder_tokens("at T08:2?")] == ["08:2"]
+
+
+@pytest.mark.parametrize("text,refused", [
+    ("`04:3Z`", False), ('"04:3Z"', False), ("'04:3Z'", False),   # the existing quote exemption, unchanged
+    ("04:3Z", True), ("`a` 04:3Z", True),
+    ("```\n04:3Z\n```", True),                                       # a code fence is not a quote form, for this either
+    ("(04:3Z)", True),
+])
+def test_the_quote_exemption_applies_to_a_truncated_time_exactly_as_to_a_placeholder(text, refused):
+    assert bool(sh.find_unread_times(text)) is refused
+
+
+@pytest.mark.parametrize("text,tokens", [
+    ("ABCT08:2", []),                    # a T inside a word is no prefix
+    ("23:5 utc", []),                    # " UTC" is upper case only
+    ("23:5 UTCS", []),                   # a closed token: a longer word is no suffix
+    ("23:5  UTC", []),                   # exactly one space
+    ("T23:5 UTCS", ["23:5"]),            # ...but the T still makes it a hit, without the suffix
+    ("2026-11-26T08:2", ["08:2"]),       # a date's T, no suffix
+    ("2026-11-26 08:2", ["08:2"]),       # a date and a space, no suffix
+    ("2026-11-26 08:26:1", ["08:26:1"]), # seconds digit missing, date prefix
+    ("T24:3Z", []), ("T08:7Z", []),      # hour 24 and minute tens 7 stay out, with a prefix too
+    ("08:2Z:5", []),                     # a colon that a word character follows is no end
+])
+def test_the_truncated_forms_are_closed(text, tokens):
+    assert [t for _, _, t in sh.placeholder_tokens(text)] == tokens
+
+
+#: Seven must_not_hit rows are DOCUMENTATION rows: no single change to the regex makes any of them a hit (their hours lie
+#: outside 00-23, or they have no hour digits, and they carry no suffix or prefix). They record shapes the detector must keep
+#: leaving alone; they are not mutation controls. The rows that ARE controls for the truncated forms are the ones with a
+#: suffix or a prefix: the tens digits, the one-digit hour, the start guard and its dot.
+DOCUMENTATION_ROWS = ["John 3:16", "file.py:52:3", "README.md:125", "localhost:8", "http://host:8", "sha256:3", "fe80::1:2"]
+
+
+def test_the_documentation_rows_are_in_the_fixture_and_not_hit():
+    assert all(r in CASES["must_not_hit"] for r in DOCUMENTATION_ROWS)
+    assert all(sh.placeholder_tokens(r) == [] for r in DOCUMENTATION_ROWS)
+
+
+def test_the_refusal_sentence_names_the_truncated_form_and_the_quote_remedy():
+    text = sh.refusal_text(sh.find_unread_times("read at 04:3Z"))
+    assert "or with its last minute or seconds digit missing (as in `04:3Z`)" in text
+    assert "wrap it in backticks" in text
+    assert "`04:3Z` (line 1, column 8)" in text
+
+
 def test_the_shared_file_is_pinned_byte_for_byte():
     got = hashlib.sha256((REPO / "factlattice/authoring/unread_time_shared.py").read_bytes()).hexdigest()
     assert got == DETECTOR_SHA256, "the shared detector changed: its twin in the other repository must change with it"
@@ -67,7 +135,7 @@ def test_the_shared_file_is_pinned_byte_for_byte():
 def test_the_shared_file_is_standard_library_only_and_keeps_the_regex():
     src = (REPO / "factlattice/authoring/unread_time_shared.py").read_text(encoding="utf-8")
     assert [l for l in src.splitlines() if l.startswith(("import ", "from "))] == ["import re", "from typing import NamedTuple"]
-    assert "(?<=\\d{4}-\\d\\d-\\d\\d[Tt])" in src and "(?![\\w:])" in src
+    assert "(?<=\\d{4}-\\d\\d-\\d\\d[Tt])" in src and "(?!\\w|:\\w)" in src and "(?![\\w:])" not in src
 
 
 def test_the_quoting_exemption_is_the_callers_not_the_detectors():

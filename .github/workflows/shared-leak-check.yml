@@ -1,0 +1,65 @@
+# shared-leak-check: the reusable workflow that runs this repository's leak check for a repository that calls it.
+#
+# WHAT IT IS. One reusable workflow (`workflow_call` alone) with one job, `leak-check`, whose script step runs the SAME script as leak-check.yml with the SAME pinned
+# run line (the 192-hour limit on the neutrality terms' age): the private terms and neutrality terms of every rules set of the private overlay, the guard's
+# builtin rules (the `mac-address` rule among them) and one planted control per run. The secret scan is not part of it; each caller keeps its own. tests/test_public_workflows_lint.py
+# pins this file's whole shape (the file name is the maintainers' ruling of 2026-11-27), and tests/test_leak_check.py checks this file and leak-check.yml against one fixed list of scan pieces.
+# WHERE IT RUNS. On the literal hosted runner. GitHub's documentation says that the job of a called workflow runs with the caller's `github` context and that `job.workflow_repository` and
+# `job.workflow_sha` name the repository and commit of the called file; that this is so for this file is confirmed on the first wiring run, not stated here as fact. The job checks out ITS OWN repository at the commit its caller pinned, through the two expressions of the
+# checkout step (`job.workflow_repository`, `job.workflow_sha`), to obtain the guard and the script. It never checks out the caller's repository or a pull request's code: the
+# pull request is read through the API as data, as in leak-check.yml, and nothing of it is built, imported or run.
+# THE TOKEN. The caller passes its own read-only overlay token by name as the secret OVERLAY_READ_TOKEN, declared `required: true` (GitHub checks only that the caller passes it, not
+# that it holds a value, so the script's own fail-closed check on a missing or empty token still applies). The job names the environment `leak-check` (the documentation says the called job is the one that names it, and receives that environment's secret value). WHICH repository's environment of that
+# name is meant, and so where each caller's token lives, is confirmed on the first wiring run; it is not stated here as fact.
+# THE ONE INPUT. `allowed_terms` is a JSON list of exact public words whose own findings are suppressed after matching, under the conditions the script's header states. It is optional;
+# with none passed the default is the empty list and nothing is suppressed. It reaches the script only through the script step's env key ALLOWED_TERMS.
+# THE ONE OUTPUT. `pr_text_sha256` is the sha256 of the pull request's title and body exactly as this run scanned them (the function pr_text_sha256 of the script: the title's UTF-8 bytes,
+# one LF, the body's UTF-8 bytes; a null body is empty; nothing trimmed or normalised), so that a caller's later job can compare its own re-read with the scan. The script writes it, as
+# one line to the file GITHUB_OUTPUT names, only on a green run, after the title and body were read in full. A refusal or a red run writes nothing, so the output is then the empty string,
+# which equals no digest. A caller's comparison must treat an empty output as a failure, never as a match. The digest is not pull-request text; the log still prints rule names and counts only.
+# THE OUTPUT OF THE LOG is rule names and counts, never a term and never PR text.
+name: shared-leak-check
+
+on:
+  workflow_call:
+    inputs:
+      allowed_terms:
+        description: exact public words whose own findings are suppressed after matching
+        type: string
+        required: false
+        default: "[]"
+    outputs:
+      pr_text_sha256:
+        description: the sha256 of the pull request's title and body as this run scanned them (empty when the run was refused or red)
+        value: ${{ jobs.leak-check.outputs.pr_text_sha256 }}
+    secrets:
+      OVERLAY_READ_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  leak-check:
+    name: leak-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: leak-check
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_text_sha256: ${{ steps.scan.outputs.pr_text_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - name: check the pull request's title, body, commit messages and changed files
+        id: scan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OVERLAY_READ_TOKEN: ${{ secrets.OVERLAY_READ_TOKEN }}
+          ALLOWED_TERMS: ${{ inputs.allowed_terms }}
+          LC_OVERLAY_REPO: 740Dave/factlattice-deploy
+        run: python3 .github/workflows/scripts/leak_check.py --max-terms-age-hours 192

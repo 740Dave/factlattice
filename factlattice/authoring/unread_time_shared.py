@@ -1,9 +1,31 @@
-"""Placeholder clock times: the detector, the quoted-span rule and the refusal text, in one file.
+"""Unread clock times: the detector, the quoted-span rule and the refusal text, in one file.
 
-A placeholder time is an HH:MM[:SS][Z or z] shaped token, standing alone or after an ISO date's `T` or `t`, that holds at least one
+The detector finds two kinds of token, both what a writer types when it wrote a time without reading a clock: a placeholder
+time and a truncated time.
+
+A PLACEHOLDER time is an HH:MM[:SS][Z or z] shaped token, standing alone or after an ISO date's `T` or `t`, that holds at least one
 real digit AND at least one x/X/? in a digit position (`04:2xZ`, `21:3?Z`). It is what a writer types when it wrote a
 time without reading a clock. A question mark right after a complete HH:MM ("approved at 03:17?") is punctuation, not a
-placeholder.
+placeholder. A placeholder ends before a word character, or before a colon that a word character follows, so `04:2xZ:ab` holds
+no token; a colon that ends the token, as in "read at 04:2xZ: by eye", is punctuation and the token is still found. The
+seconds part is read only directly after the minutes (`04:2x:30` and `04:20:1xZ` are found whole). NOT found, a known miss:
+a `Z` between the minutes and the seconds (`04:2xZ:30`).
+
+A TRUNCATED time is a clock time whose last minute or seconds digit is missing. It is found in these forms only, with an hour
+00-23 and a tens digit 0-5 for the minutes (and for the seconds): `HH:M` or `HH:MM:S` (one digit after the last colon), AND at
+least one of
+ - a `Z` or `z` right after it (`04:3Z`, `08:26:1Z`);
+ - ` UTC` right after it: one space, then upper-case UTC, not followed by a word character (`23:5 UTC`; the token includes ` UTC`);
+ - a prefix, which needs no suffix: an ISO date (four digits, two, two, joined by hyphens) and then `T`, `t` or one space (`2026-11-26 12:4`), or a `T` or
+   `t` that does not follow a word character (`T08:2`). The prefix is not part of the token.
+Without a prefix the token must also start where a placeholder may (see CANDIDATE). It must end before a word character, or before
+a colon that a word character follows (`08:2Z:ab`); a colon that ends the token is punctuation. So `T08:2+00:00`, `08:2Z,` and
+"read at 08:2Z: by eye" are hits, and `T08:25Z` and `04:31Z` (complete times) are not. A bare `12:4` with no
+suffix and no prefix is NOT a hit (it reads like a ratio or a score), and neither is any form not listed here. A token that is
+already a placeholder is reported once, as a placeholder.
+THE BARE-T RULE, stated: a `T` or `t` that does not follow a word character counts as a prefix, so an unquoted `T12:3` in a label is
+refused; quote it (backticks, double quotes or single quotes) to keep it. KNOWN LIMIT, one line: it is also refused after a
+non-word character, as in `v1.2-T08:3` and `(T12:3)`.
 
 This file carries the shared LOGIC and nothing that belongs to one program: every program that refuses such a token holds
 a byte-identical copy and calls these functions, so no two of them can disagree about what a token is, where it is, or
@@ -37,7 +59,16 @@ from typing import NamedTuple
 
 CANDIDATE = re.compile(
     r"(?:(?<![\w:.])|(?<=\d{4}-\d\d-\d\d[Tt]))"
-    r"[0-2][0-9xX?]:[0-5xX?][0-9xX?](?::[0-5xX?][0-9xX?])?[Zz]?(?![\w:])"
+    r"[0-2][0-9xX?]:[0-5xX?][0-9xX?](?::[0-5xX?][0-9xX?])?[Zz]?(?!\w|:\w)"
+)
+# A truncated time: HH:M or HH:MM:S, hour 00-23, the last digit missing, tens digit 0-5. Two alternatives, each a whole
+# token: (1) after a prefix (an ISO date and T, t or a space; or a T or t that does not follow a word character), the suffix
+# optional; (2) with no prefix, the suffix (Z, z or " UTC") required. Both end before a word character or a colon that a word character follows.
+_TRUNC_TIME = r"(?:[01][0-9]|2[0-3]):(?:[0-5][0-9]:[0-5]|[0-5])"
+_TRUNC_SUFFIX = r"(?:[Zz]| UTC)"
+TRUNCATED = re.compile(
+    r"(?:(?<=\d{4}-\d\d-\d\d[Tt ])|(?<=(?<!\w)[Tt]))" + _TRUNC_TIME + r"(?:" + _TRUNC_SUFFIX + r")?(?!\w|:\w)"
+    r"|(?<![\w:.])" + _TRUNC_TIME + _TRUNC_SUFFIX + r"(?!\w|:\w)"
 )
 _DIGIT = re.compile(r"\d")
 _PLACE = re.compile(r"[xX?]")
@@ -51,7 +82,8 @@ _LINE_SPLIT = re.compile("\r\n|[" + LINE_BREAKS + "]")
 
 
 def placeholder_tokens(text):
-    """-> [(start, end, token)] for every placeholder clock time in text."""
+    """-> [(start, end, token)] for every placeholder clock time and every truncated clock time in text (the exact forms are
+    listed at the top of this file), in order of start. A truncated match that overlaps a placeholder is dropped: one finding per token."""
     out = []
     for m in CANDIDATE.finditer(text):
         tok = m.group(0)
@@ -59,7 +91,10 @@ def placeholder_tokens(text):
             continue
         if _DIGIT.search(tok) and _PLACE.search(tok.rstrip("Zz")):
             out.append((m.start(), m.end(), tok))
-    return out
+    for m in TRUNCATED.finditer(text):
+        if not any(m.start() < e and s < m.end() for s, e, _ in out):
+            out.append((m.start(), m.end(), m.group(0)))
+    return sorted(out)
 
 
 class Hit(NamedTuple):
@@ -108,7 +143,7 @@ def refusal_text(hits, *, shell=False):
     wording for a shell command, where quoting is no exemption: it gives no quote advice and names the Edit tool."""
     found = "; ".join(
         f"`{h.token}` ({'field `' + h.field + '`, ' if h.field else ''}line {h.line}, column {h.column})" for h in hits)
-    text = (f"Unread clock time: {found}. A time with an x, X or ? in a digit place means the clock was not read. "
+    text = (f"Unread clock time: {found}. A time with an x, X or ? in a digit place, or with its last minute or seconds digit missing (as in `04:3Z`), means the clock was not read. "
             f"Read the clock with `date -u` and type the real time, or write \"time unread\". ")
     if shell:
         return text + ("A command that carries such a token is refused however it is quoted. To repair an old slip, "

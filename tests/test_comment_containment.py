@@ -184,10 +184,17 @@ class Fake:
         self.calls.append((method, path, token, body))
         one = lambda k, d="": (query.get(k) or [d])[0]  # noqa: E731
         page = int(one("page", "1"))
+        if method == "GET" and path in (f"/repos/{OVERLAY}", f"/repos/{OVERLAY}/commits/main"):  # the overlay's default branch and its head
+            if token != SECRET:
+                return 401, b'{"message":"Bad credentials"}'
+            return 200, json.dumps({"default_branch": "main"} if path == f"/repos/{OVERLAY}" else {"sha": "cd" * 20}).encode()
         m = re.fullmatch(rf"/repos/({re.escape(OVERLAY)})/contents/(.+)", path)
         if method == "GET" and m:
             if token != SECRET:
                 return 401, b'{"message":"Bad credentials"}'
+            if m.group(2) == "private":  # the folder's listing
+                names = sorted(k.split("/", 1)[1] for k in self.overlay if k.startswith("private/"))
+                return 200, json.dumps([{"name": n, "type": "file"} for n in names]).encode()
             if m.group(2) not in self.overlay:
                 return 404, b'{"message":"Not Found"}'
             return 200, self.overlay[m.group(2)]
@@ -294,6 +301,8 @@ def make_base(tmp_path, guard=GUARD):
     scripts.mkdir(parents=True, exist_ok=True)
     for f in FILES:
         shutil.copy(SCRIPTS / f, scripts / f)
+    leak = scripts / "leak_check.py"  # the digest-held required sets name files this synthetic overlay does not have: stage the script with none
+    leak.write_text(re.sub(r"^HELD_SET_DIGESTS = .*$", "HELD_SET_DIGESTS = ()", leak.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
     return base
 
 
@@ -833,7 +842,7 @@ def test_a_stale_terms_file_is_refused_past_192_hours_and_the_mode_line_prints_t
 
     server.overlay[TERMS_PATH] = json.dumps(terms_doc(generated_at=stamp(-191 * 3600))).encode()
     p, _ = run_job(tmp_path, server, "detect", "issue_comment")
-    assert p.returncode == 0 and p.stdout.splitlines()[0].endswith(", max age 192 h"), out(p)
+    assert p.returncode == 0 and ", max age 192 h, overlay commit " in p.stdout.splitlines()[0], out(p)
     server.overlay[TERMS_PATH] = json.dumps(terms_doc(generated_at=stamp(-193 * 3600))).encode()
     p, _ = run_job(tmp_path, server, "detect", "issue_comment")
     assert p.returncode == 1 and p.stdout.splitlines()[0].startswith("neutrality terms: REQUIRED, REFUSED ("), out(p)
@@ -1067,7 +1076,7 @@ def test_each_token_goes_only_to_the_route_its_job_uses_and_no_token_is_printed(
     for method, path, token, _ in server.calls:
         by_token.setdefault(token, set()).add((method, re.sub(r"/contents/.*", "/contents/<file>", path)))
     assert by_token == {
-        SECRET: {("GET", f"/repos/{OVERLAY}/contents/<file>")},
+        SECRET: {("GET", f"/repos/{OVERLAY}"), ("GET", f"/repos/{OVERLAY}/commits/main"), ("GET", f"/repos/{OVERLAY}/contents/<file>")},
         BASE_TOKEN: {
             ("GET", f"/repos/{REPO}/pulls"),
             ("GET", f"/repos/{REPO}/pulls/7/reviews"),

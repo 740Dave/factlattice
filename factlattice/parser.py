@@ -1575,27 +1575,29 @@ def parse_text(text: str, source_file: str,
     node_index_by_heading: dict[int, int] = {}  # heading position -> nodes[] index
     # Content of a node spans from its heading line to the line before the next
     # heading of ANY level (node or divider).
-    heading_line_idxs = [h[0] for h in headings]
+    # `headings` is strictly increasing in line index (one entry per line, scanned
+    # in order), so "the first heading line greater than this one" is simply the
+    # next entry -- O(1) per heading, not a rescan from the start.
+    # parent_section: a monotonic stack of (level, id) over id-bearing headings,
+    # levels strictly increasing from bottom to top. An entry at level >= the new
+    # heading's is popped: the new heading is nearer and no deeper, so it shadows
+    # the popped one for every later query. Headings without an id neither qualify
+    # as parents nor pop anything.
+    ancestor_stack: list[tuple[int, str]] = []
+    n_headings = len(headings)
 
     for hpos, (line_idx, level, node_id, doctype, title) in enumerate(headings):
         if node_id is None:
             continue
         # content end = next heading line (exclusive), else EOF
-        end_idx = n
-        for later in heading_line_idxs:
-            if later > line_idx:
-                end_idx = later
-                break
+        end_idx = headings[hpos + 1][0] if hpos + 1 < n_headings else n
         content_lines = lines[line_idx:end_idx]
         content_text = "\n".join(content_lines)
         # parent_section: nearest ancestor heading with an id and lower level
-        parent_section = None
-        for prev in range(hpos - 1, -1, -1):
-            p_level = headings[prev][1]
-            p_id = headings[prev][2]
-            if p_level < level and p_id is not None:
-                parent_section = p_id
-                break
+        while ancestor_stack and ancestor_stack[-1][0] >= level:
+            ancestor_stack.pop()
+        parent_section = ancestor_stack[-1][1] if ancestor_stack else None
+        ancestor_stack.append((level, node_id))
         for _b in range(line_idx, end_idx):
             coverage.node_body.setdefault(_b, node_id)
         props = _parse_properties(content_lines, coverage=coverage, offset=line_idx,
@@ -1641,6 +1643,12 @@ def parse_text(text: str, source_file: str,
     # them auditably distinct from header nodes.
     li_contains: list[tuple[str, str, int]] = []  # (parent_id, child_id, line_1idx)
     in_fence = False
+    # parent_section = the last id among the headings whose line is before `i`. `i` only grows,
+    # so one forward pass is enough: advance a pointer over the headings that lie before line
+    # `i`, remembering the last id seen.
+    _li_hptr = 0
+    _li_last_id: str | None = None
+    _n_headings_li = len(headings)
     for i in range(body_start, n):
         line = lines[i]
         stripped = line.strip()
@@ -1657,13 +1665,11 @@ def parse_text(text: str, source_file: str,
             continue
         coverage.record(i, BRANCH_NODE_DEF_LIST_ITEM)
         title = m.group(2).strip()
-        # parent_section = nearest preceding heading that carries an id
-        parent_section = None
-        for (h_line, _h_level, h_id, _dt, _t) in headings:
-            if h_line >= i:
-                break
-            if h_id is not None:
-                parent_section = h_id
+        while _li_hptr < _n_headings_li and headings[_li_hptr][0] < i:
+            if headings[_li_hptr][2] is not None:
+                _li_last_id = headings[_li_hptr][2]
+            _li_hptr += 1
+        parent_section = _li_last_id
         ch = content_hash(line)
         tok = _token_estimate(line)
         # ALIAS-FORM COLLAPSE ([LTS-PARSER] MULTI-ID CO-DEF, second branch, A-ruled):

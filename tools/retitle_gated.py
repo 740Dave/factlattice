@@ -18,7 +18,10 @@ THE GATE (all must hold, or nothing is written):
   2. the re-parsed file has the identical ordered node-id list, identical properties on EVERY
      node, identical titles on every OTHER node, and an identical edge list;
   3. the target's title parses to exactly the requested text.
-The new title may not contain `[`, `]` or a newline (they would change the heading grammar), and
+The new title may not contain `[`, `]` or a newline (they would change the heading grammar), and it
+is refused if it holds an unquoted placeholder clock time (the typed writers' own check, same detector,
+same quote exemption, same off switch; if the detector itself faults the write is NOT blocked and the
+output carries a warning), and
 the old title text must occur exactly once in the heading line (so the replacement cannot touch
 the id bracket).
 
@@ -35,6 +38,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from factlattice.authoring import unread_time_guard as _unread  # noqa: E402
 from factlattice.parser import parse_text  # noqa: E402
 
 
@@ -71,11 +75,18 @@ def _edges(parsed):
 
 def retitle(path, node_id: str, new_title: str, *, apply: bool = False,
             proposer: str | None = None, reason: str | None = None) -> dict:
-    p = Path(path).expanduser()
-    if not new_title or not new_title.strip():
-        raise RetitleRefused("the new title is empty.")
-    if any(c in new_title for c in "[]\n\r"):
-        raise RetitleRefused("the new title may not contain '[', ']' or a newline (they change the heading grammar).")
+    _unread.begin()
+    try:
+        out = _retitle(path, node_id, new_title, apply=apply, proposer=proposer, reason=reason)
+        fault = _unread.take()      # empty after --apply: the write step consumed (and ledgered) it
+        if fault:       # FAIL OPEN, as the writers do: the check could not run, the write was allowed
+            out["warnings"] = list(out.get("warnings") or []) + [_unread.fault_warning(fault, False)]
+        return _unread.stamp(out)
+    finally:
+        _unread.end()
+
+
+def _read(p: Path):
     try:
         base = p.read_bytes()                      # read ONCE as bytes; the write re-checks these under the lock
         text = base.decode("utf-8")
@@ -83,6 +94,19 @@ def retitle(path, node_id: str, new_title: str, *, apply: bool = False,
         raise RetitleRefused(f"cannot read {p} as UTF-8 ({type(e).__name__}); nothing written.") from e
     if "\r" in text:
         raise RetitleRefused("CRLF file: the write step would normalise every line ending; nothing written.")
+    return base, text
+
+
+def _retitle(path, node_id: str, new_title: str, *, apply: bool, proposer, reason) -> dict:
+    p = Path(path).expanduser()
+    if not new_title or not new_title.strip():
+        raise RetitleRefused("the new title is empty.")
+    if any(c in new_title for c in "[]\n\r"):
+        raise RetitleRefused("the new title may not contain '[', ']' or a newline (they change the heading grammar).")
+    found = _unread.refusal({"title": new_title})
+    if found:
+        raise RetitleRefused(found[0])
+    base, text = _read(p)
     before = _parse(text, p.name)
     node = _node(before, node_id)
     if node is None:
@@ -113,7 +137,7 @@ def retitle(path, node_id: str, new_title: str, *, apply: bool = False,
     out = {"path": str(p), "node_id": node_id, "line": line_no, "before": old_line,
            "after": cand.split("\n")[line_no - 1], "gate": "pass", "applied": False}
     if apply:
-        from factlattice.authoring.edit import EditRefused, write_whole_file
+        from factlattice.authoring.edit import EditRefused, oob_warnings, write_whole_file
         try:
             written = write_whole_file(p, cand, expect_base=base, proposer=proposer,
                                        reason=reason or f"retitle {node_id}")
@@ -121,6 +145,9 @@ def retitle(path, node_id: str, new_title: str, *, apply: bool = False,
             raise RetitleRefused(str(e)) from e
         out["applied"] = True
         out["ledger"] = getattr(written, "ledger", None)
+        warns = oob_warnings(out["ledger"], p)      # the writers' own receipt warnings, incl. the detector-fault line
+        if warns:
+            out["warnings"] = list(warns)
     return out
 
 
