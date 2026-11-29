@@ -27,6 +27,7 @@ they are on the branch under test, so a PR can change a `pull_request` workflow 
 Rulings: the maintainers' ruling of 2026-11-23 (only collaborators open PRs, issues or comments; any collaborator is trusted; forks cannot open a PR).
 """
 
+import json
 import os
 import re
 import subprocess
@@ -180,6 +181,10 @@ REFUSED_TRIGGERS = {
 CC = "comment-containment.yml"
 SHARED = "shared-leak-check.yml"  # the one reusable workflow (the maintainers' ruling of 2026-11-27 on the name); its source is publish/github/workflows/shared-leak-check.yml
 SHARED_HOLDER = (SHARED, "leak-check")  # the shared file's one holder job
+# The holder rules (L2 (d)) keep their plants over a `pull_request_target` workflow that holds the token in one staged script step: the shape leak-check.yml had before it became a caller.
+# That text is kept as a lint FIXTURE (tests/fixtures/holder-shaped-workflow.yml), judged under the name HOLD, which no real workflow has; the tables carry its entry so the plants run.
+HOLD = "holder-fixture.yml"
+HOLD_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "holder-shaped-workflow.yml")
 L0_EXCEPTIONS = {
     CC: {
         "issue_comment": {
@@ -339,9 +344,9 @@ ALERT_SECRET = "OVERLAY_ALERT_TOKEN"
 SECRETS = (OVERLAY_SECRET, MINIMISE_SECRET, ALERT_SECRET)
 L2_SECRET_EXCEPTIONS = {
     (
-        "leak-check.yml",
+        HOLD,
         "leak-check",
-    ): "reads the private rules from the overlay repository through the API with the read-only overlay token, and reads the pull request (title, body, commit messages, file blobs) through the API as data: "
+    ): "a fixture holder (the shape leak-check.yml had before it became a caller): reads the private rules from the overlay repository through the API with the read-only overlay token, and reads the pull request through the API as data: "
     "it checks out the base repository only (no `ref`, no `repository`), runs the base branch's script, and never checks out, builds or runs anything from the pull request",
     (
         CC,
@@ -379,7 +384,7 @@ _JOB = ("environment", "name", "permissions", "runs-on", "steps", "timeout-minut
 _JOB_GATED = _JOB + ("if", "needs")  # the comment workflow's minimise and alert jobs are gated by `if:` and `needs:` today
 _CC_WORKFLOW = ("name", "on", "permissions", "jobs")
 HOLDER_SHAPE = {
-    ("leak-check.yml", "leak-check"): {
+    (HOLD, "leak-check"): {
         "secret": OVERLAY_SECRET,
         "triggers": PR_TARGET,
         "environment": "leak-check",
@@ -877,7 +882,7 @@ def l2_secret_findings(name, wf):
         an `inputs` expression may be, and no other `${{ }}` outside the checkout's `repository` and `ref` and the script step's `env:` (shared_shape_findings).
     LIMITS: names are read by spelling; the pin of the `actions/checkout` action is not checked; a script that echoes its environment is outside what a workflow lint can see (the script's own tests pin that it prints no secret); `secrets: inherit`
     and a job's `uses:` of a reusable workflow are not followed (each file is read on its own; the shared file is judged as a file, not through a caller); the environments' deployment-branch policy is a repository setting and is not seen."""
-    out = shared_shape_findings(name, wf)
+    out = shared_shape_findings(name, wf) + (caller_findings(name, wf) if name in CALLER_FILES else [])
     workflow_level = {key_name(k): v for k, v in wf.items()}
     for (n, _j), spec in HOLDER_SHAPE.items():
         if n == name:
@@ -888,6 +893,8 @@ def l2_secret_findings(name, wf):
         if mentions_secret(top, s):
             out.append(f"L2 {name}: a workflow-level key references the secret {s} (only its named job may)")
     for j, job in wf["jobs"].items():
+        if (name, j) in CALLER_SECRET_EXCEPTION_NAMES:
+            continue  # the calling job names the secret by name and runs nothing; caller_findings above judges its whole shape
         if (name, j) in L2_SECRET_EXCEPTIONS:
             out += holder_job_findings(name, wf, j, job, HOLDER_SHAPE[(name, j)])
             continue
@@ -895,6 +902,151 @@ def l2_secret_findings(name, wf):
         if any(DYNAMIC_SECRETS.search(b) for b in EXPR_BODY.findall(yaml.safe_dump(job))):
             out.append(f"L2 {name}: job {j!r} reads `secrets` by a computed name (it could read one of {', '.join(SECRETS)})")
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------- the calling job
+# A repository that calls the shared leak-check workflow carries a thin calling file: one job that has `uses:` and no `steps:`, so it checks out nothing and runs nothing. The file is
+# judged by caller_findings, a function over a parsed workflow, so a test can hand it a planted bad shape. Each finding opens with a rule code in brackets, names the file, and
+# never prints a value from the file (an allowed word, a secret's value): the codes are CALLER_RULES.
+CALLER_FILES = {"leak-check.yml": "leak-check"}  # file name -> the id of its one calling job (this repository's own caller; the context GitHub shows for a called job is confirmed on the first wiring run, not assumed here)
+CALLER_SECRET_EXCEPTION_NAMES = {(f, j) for f, j in CALLER_FILES.items()}  # the (file, job) pairs L2 (d) hands to caller_findings instead of the holder rules
+CALLER_TARGET = "740Dave/factlattice/.github/workflows/shared-leak-check.yml"  # the shared file as a caller names it; the `@` that follows is the pin
+CALLER_PIN = re.compile(r"[0-9a-f]{40}")
+CALLER_TYPES = ("opened", "synchronize", "reopened", "edited")
+CALLER_PERMISSIONS = {"contents": "read", "pull-requests": "read"}  # a called job cannot hold more than its caller grants
+CALLER_JOB_KEYS = frozenset({"uses", "permissions", "secrets", "with"})
+CALLER_WORKFLOW_KEYS = frozenset({"name", "on", "permissions", "concurrency", "jobs"})
+CALLER_SECRET_EXPRESSION = "${{ secrets.OVERLAY_READ_TOKEN }}"
+CALLER_RULES = (
+    "yaml",
+    "workflow-key",
+    "trigger",
+    "types",
+    "permissions",
+    "job-count",
+    "job-key",
+    "steps",
+    "environment",
+    "uses",
+    "pin",
+    "job-permissions",
+    "secrets-inherit",
+    "secrets",
+    "secret-extra",
+    "allowed-terms-literal",
+    "allowed-terms-entry",
+    "with-key",
+)
+
+
+def caller_allowed_terms_findings(value):
+    """[(code, text)] for the `allowed_terms` value of a calling job's `with:`: a string (the shared file's input is a string) holding a literal JSON list, no `${{ }}` expression in it, and per
+    entry exactly the keys word, families and citation, with the word and the citation non-empty text and the families a non-empty list of text. Shape only: the words are linted
+    by the shared workflow on every run, and the findings never repeat an entry."""
+    if not isinstance(value, str):
+        return [("allowed-terms-literal", "`allowed_terms` is not a string holding a JSON list (the input is a string)")]
+    if "${{" in value:
+        return [("allowed-terms-literal", "`allowed_terms` holds an expression, not a literal list")]
+    try:
+        entries = json.loads(value)
+    except ValueError:
+        return [("allowed-terms-literal", "`allowed_terms` is not a JSON list")]
+    if not isinstance(entries, list):
+        return [("allowed-terms-literal", "`allowed_terms` is not a list")]
+    out = []
+    for i, e in enumerate(entries):
+        if not isinstance(e, dict) or set(e) != {"word", "families", "citation"}:
+            out.append(("allowed-terms-entry", f"entry {i} is not an object with exactly the keys word, families and citation"))
+            continue
+        fams = e["families"]
+        if not isinstance(e["word"], str) or not e["word"].strip():
+            out.append(("allowed-terms-entry", f"entry {i} has no word"))
+        if not isinstance(fams, list) or not fams or not all(isinstance(f, str) and f.strip() for f in fams):
+            out.append(("allowed-terms-entry", f"entry {i} has no pinned families"))
+        if not isinstance(e["citation"], str) or not e["citation"].strip():
+            out.append(("allowed-terms-entry", f"entry {i} has no citation"))
+    return out
+
+
+def caller_secret_findings(job):
+    """[(code, text)] for the `secrets:` of the calling job: a mapping naming exactly the overlay token, as its own expression, and no other secret; never `inherit`."""
+    secrets = job.get("secrets")
+    if secrets == "inherit":
+        return [("secrets-inherit", "the calling job uses `secrets: inherit` (it must pass the one secret by name)")]
+    if not isinstance(secrets, dict):
+        return [("secrets", "the calling job does not pass its secret by name in a `secrets:` mapping")]
+    out = []
+    names = sorted(map(key_name, secrets))
+    if OVERLAY_SECRET not in names:
+        out.append(("secrets", f"the calling job does not pass {OVERLAY_SECRET}"))
+    elif secrets[OVERLAY_SECRET] != CALLER_SECRET_EXPRESSION:
+        out.append(("secrets", f"the calling job passes {OVERLAY_SECRET} as something other than `{CALLER_SECRET_EXPRESSION}`"))
+    extra = [n for n in names if n != OVERLAY_SECRET]
+    if extra:
+        out.append(("secret-extra", f"the calling job passes {len(extra)} secret(s) besides {OVERLAY_SECRET} (it passes exactly one)"))
+    return out
+
+
+def caller_with_findings(job):
+    """[(code, text)] for the `with:` of the calling job (absent is fine): no input but `allowed_terms`, and that one a literal list of complete entries."""
+    if "with" not in job:
+        return []
+    w = job["with"]
+    if not isinstance(w, dict):
+        return [("with-key", "the calling job's `with:` is not a mapping")]
+    out = [("with-key", f"the calling job passes the input {k!r} (the shared file's one input is `allowed_terms`)") for k in sorted(map(key_name, w)) if k != "allowed_terms"]
+    return out + (caller_allowed_terms_findings(w["allowed_terms"]) if "allowed_terms" in w else [])
+
+
+def caller_job_findings(job):
+    """[(code, text)] for the one calling job: its keys, its `uses:` and pin, its permissions, its secrets and its `with:`."""
+    out = []
+    for k in sorted(map(key_name, job)):
+        if k == "steps":
+            out.append(("steps", "the calling job has `steps:` (it must check out and run nothing: a calling job has `uses:` alone)"))
+        elif k == "environment":
+            out.append(("environment", "the calling job sets `environment:` (only the called file's job may; GitHub refuses the keyword on a calling job)"))
+        elif k not in CALLER_JOB_KEYS:
+            out.append(("job-key", f"the calling job has the key {k!r}, which is not one of {sorted(CALLER_JOB_KEYS)}"))
+    uses = job.get("uses")
+    if not isinstance(uses, str) or "@" not in uses:
+        out.append(("uses", "the calling job's `uses:` is not `<file>@<sha>`"))
+    else:
+        target, _, pin = uses.partition("@")
+        if target != CALLER_TARGET:
+            out.append(("uses", f"the calling job calls {target!r}, not {CALLER_TARGET!r}"))
+        if not CALLER_PIN.fullmatch(pin):
+            out.append(("pin", "the pin after `@` is not a full 40-hexadecimal-digit commit sha (a branch, a tag and a short sha are refused)"))
+    if job.get("permissions") != CALLER_PERMISSIONS:
+        out.append(("job-permissions", f"the calling job's `permissions:` is not exactly {CALLER_PERMISSIONS!r}"))
+    return out + caller_secret_findings(job) + caller_with_findings(job)
+
+
+def caller_findings(name, wf):
+    """The calling file `name` (a key of CALLER_FILES): every defect is one finding `CALLER <file>: [<rule>] <text>` and none prints a value of the file.
+    The workflow runs on `pull_request_target` alone, with the types opened, synchronize, reopened and edited (a body-only edit is scanned again); declares `permissions: {}`; holds
+    exactly one job, the id CALLER_FILES gives; and that job (caller_job_findings) has `uses:` of the shared file at a full 40-hex sha, no `steps:`, no `environment:`, exactly the
+    read permissions, exactly the one secret by name (never `secrets: inherit`), and no input but a literal `allowed_terms`. LIMITS: the pin is read as text, not resolved (that it is
+    a commit of the public repository, and holds the file, is not seen offline); a job's `if`, `needs` and the like are refused as keys, not judged."""
+    out = [("yaml", f"line {line}: {what}") for what, line in getattr(wf, "features", ())]
+    out += [("workflow-key", f"the workflow has the key {key_name(k)!r}, which a calling file may not have") for k in wf if key_name(k) not in CALLER_WORKFLOW_KEYS]
+    on = wf.get("on", wf.get(True))
+    if events(wf) != {"pull_request_target"}:
+        out.append(("trigger", f"the triggers are {sorted(events(wf))} (a calling file runs on `pull_request_target` alone)"))
+    else:
+        types = on.get("pull_request_target", {}).get("types") if isinstance(on, dict) and isinstance(on.get("pull_request_target"), dict) else None
+        missing = [t for t in CALLER_TYPES if not isinstance(types, list) or t not in types]
+        if missing:
+            out.append(("types", f"the trigger types lack {missing}"))
+    if wf.get("permissions") != {}:
+        out.append(("permissions", "the workflow-level `permissions:` is not `{}`"))
+    jobs = wf["jobs"]
+    want = CALLER_FILES[name]
+    if list(jobs) != [want]:
+        out.append(("job-count", f"the file's jobs are {list(map(str, jobs))} (a calling file has the one job {want!r} and no other)"))
+    if want in jobs and isinstance(jobs[want], dict):
+        out += caller_job_findings(jobs[want])
+    return [f"CALLER {name}: [{code}] {text}" for code, text in out]
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------- L3
@@ -916,8 +1068,8 @@ def l3_findings(name, wf):
     RUN against a fake `gh` by test_the_api_re_check_step_*."""
     out = []
     for j, job in wf["jobs"].items():
-        if job.get("runs-on") == LITERAL:
-            continue
+        if job.get("runs-on") == LITERAL or (name, j) in CALLER_SECRET_EXCEPTION_NAMES:
+            continue  # a calling job has no runner of its own: the shared file's job runs on the literal, which L1 pins there
         cond = re.sub(r"\s+", " ", str(job.get("if", "")))
         if re.search(r"github\s*\.\s*event\b|github\s*\[", cond):
             out.append(
@@ -1085,6 +1237,12 @@ def public_texts():
     return {os.path.basename(p): open(p).read() for p in workflow_files(PUBLIC_DIR)}
 
 
+def lint_texts():
+    """The public workflows and the holder fixture (under HOLD)."""
+    with open(HOLD_FIXTURE, encoding="utf-8") as f:
+        return {**public_texts(), HOLD: f.read()}
+
+
 def dev_texts():
     return {os.path.basename(p): open(p).read() for p in workflow_files(DEV_DIR)}
 
@@ -1134,7 +1292,7 @@ def test_the_lints_see_what_they_are_about_on_the_real_public_files():
 
 # ---------------------------------------------------------------------------------------------------------------------------------- planted violations
 def mutate(rel, old, new, count=1):
-    text = public_texts()[rel]
+    text = lint_texts()[rel]
     assert text.count(old) >= count, f"the plant's anchor {old!r} is not in {rel}"
     return load_text(text.replace(old, new, count)), text.replace(old, new, count)
 
@@ -2117,12 +2275,14 @@ def holders_of(secret):
 
 def test_each_secret_is_named_by_its_listed_jobs_and_no_other_job_of_the_public_set_and_each_exception_has_its_reason():
     """Not vacuous: the rule has real holders to judge, the table's reason is stated, and the table, the shapes and the files agree."""
-    assert holders_of(OVERLAY_SECRET) == [(CC, "detect"), (LC, "leak-check"), SHARED_HOLDER]
+    assert holders_of(OVERLAY_SECRET) == [(CC, "detect"), (LC, "leak-check"), SHARED_HOLDER]  # the calling file names the secret too, by name, in its one calling job
     assert holders_of(MINIMISE_SECRET) == [(CC, "minimise")] and holders_of(ALERT_SECRET) == [(CC, "alert")]
     # the tables and the files agree: every entry is a job of a file of the set (the shared file included) and every holder of a secret has an entry
     assert sorted(L2_SECRET_EXCEPTIONS) == sorted(HOLDER_SHAPE)
-    assert sorted(h for h in HOLDER_SHAPE if h[0] in public_texts()) == sorted({h for s in SECRETS for h in holders_of(s)})
-    assert [h for h in HOLDER_SHAPE if h[0] not in public_texts()] == []
+    # every holder of a secret has an entry, except the calling job (judged by caller_findings, listed in CALLER_SECRET_EXCEPTION_NAMES); the one entry with no public file is the fixture's
+    assert sorted(h for h in HOLDER_SHAPE if h[0] in public_texts()) == sorted({h for s in SECRETS for h in holders_of(s)} - CALLER_SECRET_EXCEPTION_NAMES)
+    assert not CALLER_SECRET_EXCEPTION_NAMES & set(HOLDER_SHAPE)
+    assert [h for h in HOLDER_SHAPE if h[0] not in public_texts()] == [(HOLD, "leak-check")]
     assert all(isinstance(v, str) and len(v) > 40 for v in L2_SECRET_EXCEPTIONS.values())
     assert {HOLDER_SHAPE[h]["secret"] for h in HOLDER_SHAPE} == set(SECRETS)
     for (n, j), spec in HOLDER_SHAPE.items():
@@ -2134,24 +2294,27 @@ def test_each_secret_is_named_by_its_listed_jobs_and_no_other_job_of_the_public_
         assert spec["triggers"] == events(wf) and wf["jobs"][j]["environment"] == spec["environment"]
 
 
-def test_the_leak_check_workflow_runs_on_the_four_events_and_the_literal_runner_and_reads_the_pr_only_through_the_script():
+def test_the_leak_check_workflow_calls_the_shared_file_on_the_four_events_and_reads_nothing_itself():
     lc = load_text(public_texts()[LC])
     on = lc.get("on", lc.get(True))
     assert on == {"pull_request_target": {"types": ["opened", "synchronize", "reopened", "edited"]}}, on
     job = lc["jobs"]["leak-check"]
-    assert job["runs-on"] == LITERAL and job["environment"] == "leak-check"
+    assert "runs-on" not in job and "environment" not in job and "steps" not in job, "the calling job runs nothing: the runner and the environment are the shared file's"
     assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
-    assert [s.get("uses", "").split("@")[0] or s["run"] for s in job["steps"]] == [
+    assert job["uses"].startswith(CALLER_TARGET + "@") and set(job) == {"uses", "permissions", "secrets"}
+    # the holder fixture keeps the old assertions over the old shape: the literal runner, the environment, two steps and no PR text in the run line
+    hold = load_text(lint_texts()[HOLD])["jobs"]["leak-check"]
+    assert hold["runs-on"] == LITERAL and hold["environment"] == "leak-check" and hold["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert [s.get("uses", "").split("@")[0] or s["run"] for s in hold["steps"]] == [
         "actions/checkout",
         "python3 .github/workflows/scripts/leak_check.py --max-terms-age-hours 192",
     ]
-    assert "ref" not in (job["steps"][0].get("with") or {}) and "repository" not in (job["steps"][0].get("with") or {})
-    # nothing of the PR event is in an expression of the run text (L4's allow-list is green over the file; this names the one thing that must hold here)
-    assert "github.event" not in job["steps"][1]["run"]
+    assert "ref" not in (hold["steps"][0].get("with") or {}) and "repository" not in (hold["steps"][0].get("with") or {})
+    assert "github.event" not in hold["steps"][1]["run"]
 
 
 def planted_lc(old, new):
-    wf, text = mutate(LC, old, new)
+    wf, text = mutate(HOLD, old, new)
     return wf
 
 
@@ -2248,7 +2411,7 @@ def planted_lc(old, new):
 )
 def test_l2_d_red_on_each_planted_deviation_of_the_overlay_secrets_holder(what, old, new, expect):
     wf = planted_lc(old, new)
-    found = l2_secret_findings(LC, wf) + l2_findings(LC, wf)
+    found = l2_secret_findings(HOLD, wf) + l2_findings(HOLD, wf)
     assert any(expect in f for f in found), (what, found)
     print("RED L2 (d):", what, "->", [f for f in found if expect in f][0])
 
@@ -2264,8 +2427,11 @@ def test_l2_d_red_on_each_planted_deviation_of_the_overlay_secrets_holder(what, 
 )
 def test_l2_d_red_on_any_other_job_that_reads_the_overlay_secret_by_any_spelling(ref):
     other = "  other:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n" + ref + "\n"
-    text = public_texts()[LC] + other
-    found = l2_secret_findings(LC, load_text(text))
+    text = lint_texts()[HOLD] + other
+    found = l2_secret_findings(HOLD, load_text(text))
+    assert any("job 'other'" in f for f in found), (ref, found)
+    # the calling job's file takes the same extra job: red there too
+    found = l2_secret_findings(LC, load_text(public_texts()[LC] + other))
     assert any("job 'other'" in f for f in found), (ref, found)
     print("RED L2 (d), another job:", ref.strip(), "->", found[0])
     # the same job in the other workflows of the set is also red (the secret is named by workflow file and job)
@@ -2276,8 +2442,8 @@ def test_l2_d_red_on_any_other_job_that_reads_the_overlay_secret_by_any_spelling
 def test_l2_d_does_not_flag_the_other_workflows_secrets_and_flags_a_renamed_holder_job():
     for n in (CI, MQ):
         assert l2_secret_findings(n, load_text(public_texts()[n])) == []
-    wf = load_text(public_texts()[LC].replace("  leak-check:\n    name: leak-check", "  renamed:\n    name: leak-check"))
-    found = l2_secret_findings(LC, wf)
+    wf = load_text(lint_texts()[HOLD].replace("  leak-check:\n    name: leak-check", "  renamed:\n    name: leak-check"))
+    found = l2_secret_findings(HOLD, wf)
     assert any("job 'renamed' references the secret OVERLAY_READ_TOKEN and is not its named holder" in f for f in found), found
     print("RED L2 (d), a holder not in the table:", found[0])
 
@@ -2462,8 +2628,8 @@ def test_l2_d_red_on_a_secret_at_workflow_level_in_the_comment_workflow_for_each
 
 
 def test_l2_d_red_on_a_holder_given_to_the_wrong_workflow_the_minimise_secret_in_the_leak_check_job():
-    wf, _ = mutate(LC, "          LC_OVERLAY_REPO: 740Dave/factlattice-deploy", "          LC_OVERLAY_REPO: 740Dave/factlattice-deploy\n          X: ${{ secrets.COMMENT_MINIMISE_TOKEN }}")
-    found = l2_secret_findings(LC, wf)
+    wf, _ = mutate(HOLD, "          LC_OVERLAY_REPO: 740Dave/factlattice-deploy", "          LC_OVERLAY_REPO: 740Dave/factlattice-deploy\n          X: ${{ secrets.COMMENT_MINIMISE_TOKEN }}")
+    found = l2_secret_findings(HOLD, wf)
     assert any("a secret other than its own OVERLAY_READ_TOKEN" in f for f in found), found
 
 
@@ -2825,9 +2991,11 @@ def test_l2_d_is_red_on_the_shared_files_checkout_in_any_form_but_the_one(what):
 
 
 def test_l2_d_refuses_the_shared_file_text_under_the_leak_check_workflows_name():
-    """That name has its own holder entry (a `pull_request_target` workflow), so the shared text is judged against it."""
-    found = l2_secret_findings(LC, shared_wf())
+    """That name has its own holder entry (a `pull_request_target` workflow), so the shared text is judged against it. Under the calling file's name it is judged as a caller and refused as one."""
+    found = l2_secret_findings(HOLD, shared_wf())
     assert any("holder 'leak-check': the workflow has triggers ['workflow_call']" in f for f in found), found
+    found = l2_secret_findings(LC, shared_wf())
+    assert any("[trigger]" in f for f in found) and any("[steps]" in f for f in found) and any("[environment]" in f for f in found), found
 
 
 @pytest.mark.parametrize("other", ["other.yml", CC, "ci.yml", "shared-leak-check.yaml"])
@@ -2839,11 +3007,11 @@ def test_l2_d_refuses_the_shared_file_text_under_any_other_file_name(other):
 
 def test_l2_d_does_not_let_another_holder_read_an_input_or_declare_a_secret():
     """The input form and the declaration are the shared entry's own: the existing holders get no `inputs.` expression and no `workflow_call` declaration from it."""
-    text = public_texts()[LC].replace("          LC_OVERLAY_REPO:", "          ALLOWED_TERMS: ${{ inputs.allowed_terms }}\n          LC_OVERLAY_REPO:", 1)
+    text = lint_texts()[HOLD].replace("          LC_OVERLAY_REPO:", "          ALLOWED_TERMS: ${{ inputs.allowed_terms }}\n          LC_OVERLAY_REPO:", 1)
     assert "inputs.allowed_terms" in text
-    assert any("allow-list" in f for f in l2_secret_findings(LC, load_text(text)))
-    text = re.sub(r"^on:\n", "on:\n  workflow_call:\n    secrets:\n      OVERLAY_READ_TOKEN:\n        required: true\n", public_texts()[LC], count=1, flags=re.M)
-    found = l2_secret_findings(LC, load_text(text)) + trigger_findings(LC, load_text(text))
+    assert any("allow-list" in f for f in l2_secret_findings(HOLD, load_text(text)))
+    text = re.sub(r"^on:\n", "on:\n  workflow_call:\n    secrets:\n      OVERLAY_READ_TOKEN:\n        required: true\n", lint_texts()[HOLD], count=1, flags=re.M)
+    found = l2_secret_findings(HOLD, load_text(text)) + trigger_findings(HOLD, load_text(text))
     assert any("workflow-level key references the secret" in f for f in found) and any("'workflow_call' is not allowed" in f for f in found), found
 
 
@@ -3065,15 +3233,15 @@ def test_the_one_output_is_in_the_real_file_exactly_as_the_entry_pins_it():
     assert wf["jobs"]["leak-check"]["outputs"] == spec["job_outputs"] == {"pr_text_sha256": "${{ steps.scan.outputs.pr_text_sha256 }}"}
     assert [s.get("id") for s in wf["jobs"]["leak-check"]["steps"]] == [None, spec["output_step_id"]] and spec["job_output_expressions"] == {"steps.scan.outputs.pr_text_sha256"}
     assert set(wc) == spec["workflow_call_keys"]
-    assert "outputs" not in HOLDER_SHAPE[(LC, "leak-check")]["keys"]["job"] and "id" not in HOLDER_SHAPE[(LC, "leak-check")]["keys"]["script"], "only the shared entry may have an output"
+    assert "outputs" not in HOLDER_SHAPE[(HOLD, "leak-check")]["keys"]["job"] and "id" not in HOLDER_SHAPE[(HOLD, "leak-check")]["keys"]["script"], "only the shared entry may have an output"
 
 
 def test_no_other_holder_may_hold_an_output_or_a_step_id_it_did_not_have():
     """The output keys are the shared entry's own: the leak-check workflow, which runs the same script, gets no `outputs:` and no step id from them."""
-    text = public_texts()[LC]
+    text = lint_texts()[HOLD]
     for old, new in (("    permissions:\n      contents: read", "    outputs:\n      pr_text_sha256: ${{ steps.scan.outputs.pr_text_sha256 }}\n    permissions:\n      contents: read"), ("      - name: check the pull request's", "      - id: scan\n        name: check the pull request's")):
         assert old in text
-        found = l2_secret_findings(LC, load_text(text.replace(old, new, 1)))
+        found = l2_secret_findings(HOLD, load_text(text.replace(old, new, 1)))
         assert any("allow-list" in f for f in found), found
 
 
@@ -3126,7 +3294,7 @@ def test_the_shared_file_yaml_features_are_found_on_the_nodes_and_not_after_cons
 
 
 # ---- the allow-list on the EXISTING holders: the keys their real files use today, and every key beside them is red
-HOLDER_FILES = {LC: ["leak-check"], CC: ["detect", "minimise", "alert"]}
+HOLDER_FILES = {HOLD: ["leak-check"], CC: ["detect", "minimise", "alert"]}
 JOB_ANCHOR = "    permissions:\n"  # the job-level `permissions:` of each holder: the plants go in front of it
 EXISTING_HOLDER_EDITS = {
     "job if: false": lambda j: (JOB_ANCHOR, "    if: false\n" + JOB_ANCHOR),
@@ -3150,8 +3318,8 @@ EXISTING_HOLDER_EDITS = {
 
 
 def existing_holder_text(file, job, edit):
-    """The real file with `edit` applied inside `job`'s section only; (None) when the plant has no line to hang on in that job."""
-    text = public_texts()[file]
+    """The real file (or the holder fixture) with `edit` applied inside `job`'s section only; (None) when the plant has no line to hang on in that job."""
+    text = lint_texts()[file]
     old, new = edit(job)
     start = text.index(f"\n  {job}:\n")
     later = [text.index(f"\n  {o}:\n") for o in HOLDER_FILES[file] if o != job and text.index(f"\n  {o}:\n") > start]
@@ -3175,7 +3343,7 @@ def test_the_allow_list_turns_an_existing_holder_red_on_a_key_beside_its_real_ke
 
 
 def test_the_allow_list_leaves_the_real_holder_files_green_and_names_exactly_the_keys_they_use():
-    pub = {n: load_text(t) for n, t in public_texts().items()}
+    pub = {n: load_text(t) for n, t in lint_texts().items()}  # the holder fixture is a holder file of this test too
     for (n, j), spec in HOLDER_SHAPE.items():
         if n not in pub:
             continue

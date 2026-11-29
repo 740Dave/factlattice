@@ -1,4 +1,4 @@
-"""The required leak check over a pull request's content (run by leak-check.yml, a `pull_request_target` workflow, as BASE-branch code).
+"""The required leak check over a pull request's content (run by the shared workflow shared-leak-check.yml, which the `pull_request_target` caller leak-check.yml calls, as code of the pinned commit of this repository).
 
 WHAT IT READS, AS DATA, THROUGH THE API (the job checks out the base repository only, and nothing here executes or imports anything from the pull request): the PR's title,
 body and head branch name; every commit's message and its author and committer (each as `name <email>`); and every changed file's path and contents (the git blobs of the head

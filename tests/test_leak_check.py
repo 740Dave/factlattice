@@ -1,4 +1,4 @@
-"""The required leak check over a pull request's content (scripts/leak_check.py, run by the public workflow leak-check.yml).
+"""The required leak check over a pull request's content (scripts/leak_check.py, run by the shared workflow shared-leak-check.yml, which the public caller leak-check.yml calls).
 
 Every term and every rule here is SYNTHETIC (`quillworks`, `marblefoundry`, `zorpbot`, `frumpkin-lib`): nothing real is read, and a planted "leak" is a made-up
 string. The GitHub API is a FAKE, a stub HTTP server on 127.0.0.1 that this file starts; nothing here contacts GitHub. The script runs as a subprocess, the way the
@@ -280,7 +280,7 @@ def make_base(tmp_path, agents=(), guard=GUARD, held=()):
     return base
 
 
-def workflow_run_text(file=LC_FILE):
+def workflow_run_text(file=SHARED_FILE):
     wf = yaml.safe_load((WORKFLOWS / file).read_text(encoding="utf-8"))
     return next(s["run"] for s in wf["jobs"]["leak-check"]["steps"] if "run" in s)
 
@@ -670,10 +670,11 @@ def test_shell_text_in_the_title_body_and_commit_message_is_text_and_leaves_no_m
 
 
 def test_the_workflow_never_puts_pr_text_in_the_environment_or_a_command():
-    wf = yaml.safe_load((WORKFLOWS / LC_FILE).read_text(encoding="utf-8"))
+    """The scan step is in the shared file (leak-check.yml only calls it); its env holds the token, the overlay name and the one input, and nothing of the event."""
+    wf = yaml.safe_load((WORKFLOWS / SHARED_FILE).read_text(encoding="utf-8"))
     step = next(s for s in wf["jobs"]["leak-check"]["steps"] if "run" in s)
     assert step["run"] == RUN_LINE
-    assert sorted(step["env"]) == ["GITHUB_TOKEN", "LC_OVERLAY_REPO", "OVERLAY_READ_TOKEN"]
+    assert sorted(step["env"]) == ["ALLOWED_TERMS", "GITHUB_TOKEN", "LC_OVERLAY_REPO", "OVERLAY_READ_TOKEN"]
     assert not any("github.event" in str(v) for v in step["env"].values())
 
 
@@ -1356,7 +1357,7 @@ def test_the_digest_refuses_a_title_or_body_that_is_not_text():
 # request's reads all succeeded and the head did not move) and scanned with no finding. A refusal and a red run write NOTHING (the output then reads as the empty string, which
 # equals no digest of a re-read, since a digest is always 64 hex). The digest is pr_text_sha256 of the title and body of the FIRST read, the text the scan used.
 DIGEST_LINE = re.compile(r"pr_text_sha256=[0-9a-f]{64}\n")
-BOTH_FILES = [LC_FILE, SHARED_FILE]
+SCAN_FILES = [SHARED_FILE]  # the files that hold the scan pieces and the run line; leak-check.yml only calls the shared file and holds none of them (test_the_calling_file_...)
 
 
 def run_with_output(tmp_path, server, file=SHARED_FILE, **kw):
@@ -1366,7 +1367,7 @@ def run_with_output(tmp_path, server, file=SHARED_FILE, **kw):
     return p, (target.read_text(encoding="utf-8") if target.exists() else None)
 
 
-@pytest.mark.parametrize("file", BOTH_FILES)
+@pytest.mark.parametrize("file", SCAN_FILES)
 def test_the_digest_output_equals_the_digest_of_the_title_and_body_that_were_scanned(tmp_path, server, file):
     server.pr["title"], server.pr["body"] = "a clean title", "a clean body\r\nwith a CRLF and trailing spaces   \n"
     p, written = run_with_output(tmp_path, server, file)
@@ -1488,7 +1489,7 @@ def test_a_digest_output_file_that_cannot_be_written_refuses_the_run_and_names_t
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------- the two workflow files run the same scan (the shared leak check's fixed list of pieces)
-# THE FIXED LIST. The shared workflow runs every piece below, and so does leak-check.yml: both are checked against this one list. A change to the list (a piece added, dropped or renamed) is
+# THE FIXED LIST. The shared workflow runs every piece below; leak-check.yml, the caller, calls it and holds none (test_the_calling_file_...): the shared file is checked against this one list. A change to the list (a piece added, dropped or renamed) is
 # made here, in the same PR as the change to the scan, and updates the checks below with it (SDLC.md, the rule on the shared leak check's scan pieces). Each piece is carried by the script
 # step of the file (what it runs and what it is given) and by the script's own code; a piece is MISSING from a file when either half is gone.
 SCAN_PIECES = (
@@ -1507,7 +1508,8 @@ def script_step(wf):
 def missing_pieces(workflow_text, script_src, guard_src):
     """-> the SCAN_PIECES that a workflow file (its text) does not run, given the script's and the guard's source: each piece needs its half in the file's script step and its half in the code."""
     wf = yaml.safe_load(workflow_text)
-    step, checkout = script_step(wf) if any("run" in x for x in wf["jobs"]["leak-check"]["steps"]) else ({}, {})
+    steps = wf["jobs"]["leak-check"].get("steps", [])  # a calling job has none
+    step, checkout = script_step(wf) if any("run" in x for x in steps) else ({}, {})
     run, env = str(step.get("run", "")), step.get("env") or {}
     runs_script = run.startswith("python3 .github/workflows/scripts/leak_check.py")
     file_side = {
@@ -1529,10 +1531,16 @@ def real_sources():
     return (SCRIPTS / "leak_check.py").read_text(encoding="utf-8"), GUARD.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("file", BOTH_FILES)
+@pytest.mark.parametrize("file", SCAN_FILES)
 def test_each_workflow_file_runs_every_piece_of_the_fixed_scan_list(file):
     script_src, guard_src = real_sources()
     assert missing_pieces((WORKFLOWS / file).read_text(encoding="utf-8"), script_src, guard_src) == [], file
+
+
+def test_the_calling_file_holds_no_scan_piece_and_so_the_comparison_is_red_on_it():
+    """The negative control of the comparison: a file that does not run the scan (the caller) is reported as missing every piece, so the green on the shared file is not vacuous."""
+    script_src, guard_src = real_sources()
+    assert missing_pieces((WORKFLOWS / LC_FILE).read_text(encoding="utf-8"), script_src, guard_src) == list(SCAN_PIECES)
 
 
 def test_the_fixed_list_is_the_four_pieces_the_shared_workflow_names():
@@ -1565,7 +1573,7 @@ WORKFLOW_PIECE_REMOVALS = {
 }
 
 
-@pytest.mark.parametrize("file", BOTH_FILES)
+@pytest.mark.parametrize("file", SCAN_FILES)
 @pytest.mark.parametrize("what", sorted(WORKFLOW_PIECE_REMOVALS))
 def test_a_workflow_copy_with_one_piece_removed_fails_the_comparison_and_names_the_piece(file, what):
     edit, expected = WORKFLOW_PIECE_REMOVALS[what]
@@ -1592,25 +1600,61 @@ def test_a_code_copy_with_one_piece_removed_fails_the_comparison_for_both_files_
     script_src, guard_src = real_sources()
     assert old in (script_src if which == "script" else guard_src), old
     mutated = (script_src.replace(old, new, 1), guard_src) if which == "script" else (script_src, guard_src.replace(old, new, 1))
-    for file in BOTH_FILES:
+    for file in SCAN_FILES:
         missing = missing_pieces((WORKFLOWS / file).read_text(encoding="utf-8"), *mutated)
         assert set(missing) == expected, (file, what, missing)
 
 
-def test_the_shared_file_script_step_is_the_leak_check_script_step_beside_its_input_and_its_id():
-    lc, shared = (yaml.safe_load((WORKFLOWS / f).read_text(encoding="utf-8")) for f in BOTH_FILES)
-    (lc_step, lc_co), (sh_step, sh_co) = script_step(lc), script_step(shared)
-    assert lc_step["run"] == sh_step["run"] == RUN_LINE
-    assert sh_step["name"] == lc_step["name"]
-    assert {k: v for k, v in sh_step["env"].items() if k != "ALLOWED_TERMS"} == lc_step["env"]
-    assert sh_step["env"]["ALLOWED_TERMS"] == "${{ inputs.allowed_terms }}" and sh_step["id"] == "scan" and "id" not in lc_step
-    assert lc_co["uses"] == sh_co["uses"] and sh_co["with"] == {"repository": "${{ job.workflow_repository }}", "ref": "${{ job.workflow_sha }}", "persist-credentials": False}
-    for wf in (lc, shared):
-        assert wf["jobs"]["leak-check"]["runs-on"] == "ubuntu-latest" and wf["jobs"]["leak-check"]["environment"] == "leak-check"
-        assert wf["jobs"]["leak-check"]["permissions"] == {"contents": "read", "pull-requests": "read"}
+def test_the_calling_file_runs_nothing_and_the_shared_file_keeps_the_scan_step_the_caller_called_for():
+    """leak-check.yml is a caller: one job with `uses:` of the shared file, no steps, the token by name. The scan step, its run line, the runner and the environment are the shared file's."""
+    lc, shared = (yaml.safe_load((WORKFLOWS / f).read_text(encoding="utf-8")) for f in (LC_FILE, SHARED_FILE))
+    caller, job = lc["jobs"]["leak-check"], shared["jobs"]["leak-check"]
+    assert "steps" not in caller and "runs-on" not in caller and "environment" not in caller
+    assert caller["uses"].startswith("740Dave/factlattice/.github/workflows/shared-leak-check.yml@")
+    assert caller["secrets"] == {"OVERLAY_READ_TOKEN": "${{ secrets.OVERLAY_READ_TOKEN }}"}
+    assert caller["permissions"] == job["permissions"] == {"contents": "read", "pull-requests": "read"}
+    sh_step, sh_co = script_step(shared)
+    assert sh_step["run"] == RUN_LINE
+    assert sh_step["env"]["OVERLAY_READ_TOKEN"] == "${{ secrets.OVERLAY_READ_TOKEN }}" and sh_step["env"]["LC_OVERLAY_REPO"]
+    assert sh_step["env"]["ALLOWED_TERMS"] == "${{ inputs.allowed_terms }}" and sh_step["id"] == "scan"
+    assert sh_co["with"] == {"repository": "${{ job.workflow_repository }}", "ref": "${{ job.workflow_sha }}", "persist-credentials": False}
+    assert job["runs-on"] == "ubuntu-latest" and job["environment"] == "leak-check"
+    assert shared_step_pin_problems((WORKFLOWS / SHARED_FILE).read_text(encoding="utf-8")) == []
 
 
-@pytest.mark.parametrize("file", BOTH_FILES)
+# The two values of the shared file's steps that no other check pins: the checkout action's full-sha `uses:` (exactly as it was on main) and the job's read-only token expression.
+CHECKOUT_USES = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+TOKEN_EXPRESSION = "${{ github.token }}"
+
+
+def shared_step_pin_problems(text):
+    wf = yaml.safe_load(text)
+    step, checkout = script_step(wf)
+    out = []
+    if str(checkout.get("uses", "")).split(" ")[0] != CHECKOUT_USES:
+        out.append("the checkout's `uses:` is not the pinned full-sha action")
+    if step["env"].get("GITHUB_TOKEN") != TOKEN_EXPRESSION:
+        out.append("GITHUB_TOKEN is not `${{ github.token }}`")
+    return out
+
+
+SHARED_STEP_PLANTS = {
+    "the checkout action is a branch": ("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "actions/checkout@main", "checkout"),
+    "the token is a literal": ("GITHUB_TOKEN: ${{ github.token }}", "GITHUB_TOKEN: literal-value", "GITHUB_TOKEN"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(SHARED_STEP_PLANTS))
+def test_the_shared_file_pins_its_checkout_action_and_its_token_expression(what):
+    old, new, expect = SHARED_STEP_PLANTS[what]
+    text = (WORKFLOWS / SHARED_FILE).read_text(encoding="utf-8")
+    assert shared_step_pin_problems(text) == [], "the control (the unchanged file) must pass first"
+    assert old in text, old
+    found = shared_step_pin_problems(text.replace(old, new, 1))
+    assert len(found) == 1 and expect in found[0], found
+
+
+@pytest.mark.parametrize("file", SCAN_FILES)
 def test_the_run_line_of_each_workflow_file_is_pinned_exactly(file):
     """The one run line, character for character: 999999 hours, a missing option, a second option or a shell tail is red (the lint accepts any numeric option; this pins the value)."""
     assert workflow_run_text(file) == RUN_LINE, (file, workflow_run_text(file))

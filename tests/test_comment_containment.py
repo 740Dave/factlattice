@@ -1334,9 +1334,11 @@ def test_the_workflow_runs_on_two_events_and_a_schedule_and_keeps_every_job_to_i
     }
     # the event's text is never in the environment or a command: no step names any event field at all
     assert "github.event" not in yaml.safe_dump(wf)
-    # the environment `leak-check` belongs to the pull-request check alone
-    leak = yaml.safe_load((PUBLIC_DIR / "leak-check.yml").read_text(encoding="utf-8"))
+    # the environment `leak-check` belongs to the pull-request check alone: its job is in the shared workflow, which leak-check.yml calls (a calling job may not name an environment)
+    leak = yaml.safe_load((PUBLIC_DIR / "shared-leak-check.yml").read_text(encoding="utf-8"))
+    caller = yaml.safe_load((PUBLIC_DIR / "leak-check.yml").read_text(encoding="utf-8"))
     assert leak["jobs"]["leak-check"]["environment"] == "leak-check" and "leak-check" not in {v["environment"] for v in wf["jobs"].values()}
+    assert "environment" not in caller["jobs"]["leak-check"]
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------- round 3: the alert key follows the object's current text
